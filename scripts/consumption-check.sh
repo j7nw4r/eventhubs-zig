@@ -47,13 +47,16 @@ trap 'rm -rf "$work"' EXIT
 make_project() {
     # make_project <name> writes the skeleton of one scratch consumer
     # project: a minimal build.zig.zon for `zig fetch --save` to edit.
+    # The scratch packages reuse the repository's own package name and
+    # fingerprint, because Zig derives the required fingerprint prefix
+    # from the package name hash.
     name=$1
     mkdir -p "$work/$name/src"
     cat >"$work/$name/build.zig.zon" <<EOF
 .{
-    .name = .$name,
+    .name = .eventhubs,
     .version = "0.0.0",
-    .fingerprint = 0xa11ce55ba0e1e00d,
+    .fingerprint = 0x4f8f5fc1180bc5da,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
     .paths = .{
