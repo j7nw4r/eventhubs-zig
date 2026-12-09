@@ -10,21 +10,25 @@ library. The package ships two modules:
 
 ## Status
 
-**Pre-release. Do not use in production before 1.0.0.**
+**1.0.0 is released.** The API is stable from this release onward, under the
+SemVer policy below.
 
-The AMQP 1.0 client is feature-complete for its 1.0.0 scope and proven against
-a real broker: codec, framing, TLS and SASL transport, connection, session,
-sender and receiver links with flow control and dispositions, and
-request/response pairs. The Event Hubs module is functionally complete for
-its GA scope: connection strings, SAS and Entra ID credentials, CBS token
-refresh, the producer, the partition consumer, the management client, the
-error and retry model, and the recovery layer are all in, and the live suite
-runs against the emulator on every push. What remains for 1.0.0 is the API
-review, the GA release machinery, and live-suite hardening.
+Both modules are feature-complete for the 1.0.0 scope. The AMQP 1.0 client
+covers the codec, framing, the TLS and SASL transport, the connection, the
+session, the sender and receiver links with flow control and dispositions,
+and request/response pairs. The interop tier runs that client against a real
+broker on every push.
 
-Track the work in [issue #1](https://github.com/j7nw4r/eventhubs-zig/issues/1)
-and the [Rust SDK parity plan](https://github.com/j7nw4r/eventhubs-zig/issues/40).
-The original design is in [`docs/design.md`](docs/design.md).
+The Event Hubs module covers connection strings, SAS and Entra ID credentials,
+CBS token refresh, the producer, the partition consumer, the management client,
+the error and retry model, and the recovery layer. Its live suite runs against
+the emulator on every push, and the v1.0.0 tag passed the same suite against a
+real Azure namespace.
+
+Read the post-GA plan in the
+[Rust SDK parity epic](https://github.com/j7nw4r/eventhubs-zig/issues/40).
+The design contract is in [`docs/design.md`](docs/design.md), and the release
+notes are in [`CHANGELOG.md`](CHANGELOG.md).
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -46,9 +50,13 @@ The original design is in [`docs/design.md`](docs/design.md).
 
 ## Installation
 
+Pin a release tag:
+
 ```
-zig fetch --save git+https://github.com/j7nw4r/eventhubs-zig
+zig fetch --save "git+https://github.com/j7nw4r/eventhubs-zig#v1.0.0"
 ```
+
+Drop the `#v1.0.0` ref to track the default branch instead.
 
 Then wire one or both modules into your `build.zig`:
 
