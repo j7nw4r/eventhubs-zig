@@ -30,6 +30,27 @@ pub const credential = @import("auth/credential.zig");
 /// the pre-formed signature credential.
 pub const sas = @import("auth/sas.zig");
 
+/// The Event Hubs event types and the batch envelope. This file holds every
+/// vendor name in the SDK, which is what keeps the `amqp` module clean.
+pub const event_data = @import("event_data.zig");
+
+/// An event that a caller publishes.
+pub const EventData = event_data.EventData;
+/// An event that a receiver got back from the service.
+pub const ReceivedEventData = event_data.ReceivedEventData;
+/// The last enqueued position of a partition.
+pub const LastEnqueuedProperties = event_data.LastEnqueuedProperties;
+/// A set of events that one send carries, measured against a maximum size.
+pub const Batch = event_data.Batch;
+/// The message that one send of a batch puts on the wire.
+pub const BatchEnvelope = event_data.BatchEnvelope;
+/// The message format that marks a batch envelope on the wire.
+pub const batch_message_format = event_data.batch_message_format;
+
+/// The Jenkins lookup3 partition-key hash and the partition index rule. The
+/// hash places a keyed event on the same partition as the other SDK clients.
+pub const partition_hash = @import("partition_hash.zig");
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
 }
@@ -41,4 +62,6 @@ test {
     _ = connection_string;
     _ = credential;
     _ = sas;
+    _ = event_data;
+    _ = partition_hash;
 }
