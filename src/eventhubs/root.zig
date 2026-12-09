@@ -63,6 +63,23 @@ pub const models = @import("models.zig");
 /// the transport seam, and the retry loop.
 pub const management = @import("management.zig");
 
+/// The client facade: one connection, one session, the CBS client, and the
+/// management client behind the two entry points of design.md step 17.
+pub const client = @import("client.zig");
+
+/// The client facade type.
+pub const Client = client.Client;
+/// The options bag of the client facade.
+pub const ClientOptions = client.Options;
+/// The parsed connection string type.
+pub const ConnectionString = connection_string.ConnectionString;
+/// The credential interface type.
+pub const Credential = credential.Credential;
+/// The hub properties model.
+pub const EventHubProperties = models.EventHubProperties;
+/// The partition properties model.
+pub const PartitionProperties = models.PartitionProperties;
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
 }
@@ -79,4 +96,5 @@ test {
     _ = partition_hash;
     _ = models;
     _ = management;
+    _ = client;
 }

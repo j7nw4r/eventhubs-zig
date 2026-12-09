@@ -53,6 +53,26 @@ pub fn build(b: *std.Build) void {
     );
     interop_step.dependOn(&b.addRunArtifact(interop_tests).step);
 
+    // zig build test-live: the live tier. The root imports the eventhubs
+    // module, and every test skips itself when the environment variables of
+    // test/live/harness.zig are absent, so the step exits zero without a
+    // namespace.
+    const live_mod = b.createModule(.{
+        .root_source_file = b.path("test/live/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "eventhubs", .module = eventhubs_mod }},
+    });
+    const live_tests = b.addTest(.{
+        .name = "live-test",
+        .root_module = live_mod,
+    });
+    const live_step = b.step(
+        "test-live",
+        "Run the live tests against a real Event Hubs namespace",
+    );
+    live_step.dependOn(&b.addRunArtifact(live_tests).step);
+
     // zig build fmt: the format check that CI runs. Add each new top-level
     // source directory to this list, or its files escape the check.
     const fmt_check = b.addFmt(.{

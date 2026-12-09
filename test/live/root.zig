@@ -1,0 +1,12 @@
+//! The root of the live test tier.
+//!
+//! The tier imports the eventhubs module and drives it against a real Azure
+//! Event Hubs namespace. Read the harness for the environment variables and
+//! the skip rule.
+
+const std = @import("std");
+
+test {
+    _ = @import("harness.zig");
+    _ = @import("management_test.zig");
+}
