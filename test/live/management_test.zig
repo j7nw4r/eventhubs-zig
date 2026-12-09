@@ -44,7 +44,7 @@ test "the smoke client reads the hub properties and every partition" {
     // the hub name, the id that was asked for, and the sequence numbers.
     for (props.partition_ids) |id| {
         var part = try client.getPartitionProperties(id, null);
-        part.deinit(gpa);
+        defer part.deinit(gpa);
         try testing.expectEqualStrings(hub, part.event_hub_name);
         try testing.expectEqualStrings(id, part.id);
     }

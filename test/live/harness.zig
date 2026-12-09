@@ -36,6 +36,12 @@ pub const connection_string_var = "EVENTHUB_CONNECTION_STRING";
 /// connection string.
 pub const hub_name_var = "EVENTHUB_NAME";
 
+/// The environment variable that marks the run as targeting the Azure
+/// Event Hubs emulator. The CI emulator tier and the local emulator
+/// walkthrough set it to `1`. It carries no secret and drives the
+/// capability skip below.
+pub const emulator_var = "EVENTHUB_EMULATOR";
+
 /// The connection string and the optional hub name of one test run.
 pub const Config = struct {
     /// The connection string, owned. `deinit` erases and frees it.
@@ -87,6 +93,29 @@ fn envAlloc(gpa: Allocator, name: []const u8) !?[]u8 {
         error.EnvironmentVariableMissing => null,
         else => |e| return e,
     };
+}
+
+// -------------------------------------------------------------------------
+// The capability skip
+// -------------------------------------------------------------------------
+
+/// Returns true when the run targets the Azure Event Hubs emulator, which
+/// is marked with `EVENTHUB_EMULATOR=1`.
+pub fn isEmulator() bool {
+    const value = testing.environ.getPosix(emulator_var) orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+/// Skips the current test when the run targets the emulator, because the
+/// named capability is one the emulator lacks. The emulator is not a
+/// Dedicated cluster: it has no geo-disaster recovery, no Entra ID, and no
+/// autoscale, so a test that asserts on one of those must call this before
+/// it asserts. The known case is the geo- replication assertions. When the
+/// capability has a management fallback, the fallback is the management
+/// read, `getPartitionProperties`, which the emulator serves.
+pub fn skipOnEmulator(comptime capability: []const u8) !void {
+    if (isEmulator()) return error.SkipZigTest;
+    _ = capability;
 }
 
 // -------------------------------------------------------------------------

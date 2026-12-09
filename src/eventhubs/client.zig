@@ -236,13 +236,18 @@ pub const Client = struct {
         // The options bag is empty at step 17, so the entry points do not
         // read it.
         _ = options;
-        return openClient(gpa, io, .{
+        const client = try openClient(gpa, io, .{
             .fqdn = conn.fully_qualified_namespace,
             .port = conn.port,
             .tls = conn.use_tls,
             .event_hub = hub,
             .credential = cred,
         });
+        // The open copied the endpoint and the hub name, and the credential
+        // copied the key pair, so the parse result is dead once the client
+        // exists.
+        conn.deinit(gpa);
+        return client;
     }
 
     /// Build a client for one hub of one namespace.

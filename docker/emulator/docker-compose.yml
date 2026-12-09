@@ -1,0 +1,43 @@
+# The Azure Event Hubs emulator stack of the emulator CI tier.
+#
+# The images come from the Microsoft Learn page for the Event Hubs
+# emulator. This tier pins the exact tags instead of the floating
+# "latest", so an image change cannot move the test tier under it:
+#   - mcr.microsoft.com/azure-messaging/eventhubs-emulator:2.2.1 is the
+#     newest release tag on Microsoft Container Registry when this file
+#     was written.
+#   - mcr.microsoft.com/azure-storage/azurite:3.38.0 is the newest
+#     stable Azurite release tag; the emulator depends on Azurite for
+#     its metadata and blob stores.
+#
+# The configuration mounts over the image default and declares one hub,
+# "eh1", with 4 partitions, matching the partition count the live tests
+# may rely on. The $Default consumer group is not listed: the emulator
+# creates it automatically and rejects it in the supplied configuration,
+# per the Microsoft Learn emulator overview.
+#
+# The AMQP port 5672 is published for the host-side test runner. The
+# Kafka and gRPC ports of the Learn page are not published; this tier
+# speaks AMQP only.
+services:
+  emulator:
+    image: mcr.microsoft.com/azure-messaging/eventhubs-emulator:2.2.1
+    environment:
+      BLOB_SERVER: azurite
+      METADATA_SERVER: azurite
+      ACCEPT_EULA: "Y"
+    ports:
+      - "5672:5672"
+    volumes:
+      # The z option relabels the mount for SELinux, which denies the
+      # container user the default label of a file under a home directory.
+      # On a host without SELinux the option does nothing.
+      - ./config.json:/Eventhubs_Emulator/ConfigFiles/Config.json:ro,z
+    depends_on:
+      - azurite
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0
+    volumes:
+      - azurite-data:/data
+volumes:
+  azurite-data:
