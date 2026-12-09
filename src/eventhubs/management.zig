@@ -618,17 +618,21 @@ pub const ManagementClient = struct {
     io: Io,
     transport: Transport,
     credential: Credential,
+    /// The fully qualified namespace, borrowed like the hub name. Both
+    /// borrows must outlive the client.
+    fqdn: []const u8,
     event_hub: []const u8,
     retry_options: retry.RetryOptions = .{},
 
     /// Build the client over `transport`. The call takes ownership of the
-    /// transport and frees it in `deinit`. The credential and the hub name
-    /// stay owned by the caller.
+    /// transport and frees it in `deinit`. The credential, the namespace, and
+    /// the hub name stay owned by the caller.
     pub fn init(
         gpa: Allocator,
         io: Io,
         transport: Transport,
         credential: Credential,
+        fqdn: []const u8,
         event_hub: []const u8,
     ) Allocator.Error!*ManagementClient {
         const self = try gpa.create(ManagementClient);
@@ -638,6 +642,7 @@ pub const ManagementClient = struct {
             .io = io,
             .transport = transport,
             .credential = credential,
+            .fqdn = fqdn,
             .event_hub = event_hub,
         };
         return self;
@@ -709,7 +714,19 @@ pub const ManagementClient = struct {
             attempt_block: {
                 // A credential failure surfaces as it is: the loop of this
                 // module retries the round trip, not the token fetch.
-                var token: Token = try self.credential.getToken(self.event_hub, self.gpa);
+
+                // The management token signs for the connection resource,
+                // not for the bare hub name, which draws status-code 401
+                // with the description `InvalidAudience`. The shape follows
+                // .NET `EventHubConnection` and matches the link audiences.
+                const audience = try std.fmt.allocPrint(
+                    self.gpa,
+                    "amqps://{s}/{s}",
+                    .{ self.fqdn, self.event_hub },
+                );
+                defer self.gpa.free(audience);
+
+                var token: Token = try self.credential.getToken(audience, self.gpa);
                 defer token.deinit(self.gpa);
 
                 var request = try buildReadRequest(
@@ -825,12 +842,17 @@ fn jitterByte(io: Io) u8 {
 const testing = std.testing;
 
 const test_hub = "test-hub";
+const test_fqdn = "example.servicebus.windows.net";
+const test_audience = "amqps://example.servicebus.windows.net/test-hub";
 const test_token = "SharedAccessSignature sr=test&sig=abc&se=9999999999";
 
-/// A credential that hands back one fixed token.
+/// A credential that hands back one fixed token and owns a copy of the
+/// audience of the last request.
 const FixedCredential = struct {
+    gpa: Allocator,
     token_value: []const u8,
     get_count: usize = 0,
+    last_audience: ?[]const u8 = null,
 
     fn credential(self: *FixedCredential) Credential {
         return .{
@@ -843,9 +865,10 @@ const FixedCredential = struct {
     }
 
     fn getTokenImpl(ptr: *anyopaque, audience: []const u8, gpa: Allocator) anyerror!Token {
-        _ = audience;
         const self: *FixedCredential = @ptrCast(@alignCast(ptr));
         self.get_count += 1;
+        if (self.last_audience) |old| self.gpa.free(old);
+        self.last_audience = try self.gpa.dupe(u8, audience);
         return .{
             .value = try gpa.dupe(u8, self.token_value),
             .expires_at = 9_999_999_999,
@@ -986,7 +1009,7 @@ const Fixture = struct {
     fn start(self: *Fixture, gpa: Allocator, io: Io, steps: []const Step) !void {
         self.gpa = gpa;
         self.io = io;
-        self.cred = .{ .token_value = test_token };
+        self.cred = .{ .gpa = gpa, .token_value = test_token };
         self.transport = .{ .steps = steps };
         // The fixture starts as undefined, which skips the field default,
         // so the retry options get an explicit assignment here. The delay
@@ -997,6 +1020,7 @@ const Fixture = struct {
             io,
             self.transport.transport(),
             self.cred.credential(),
+            test_fqdn,
             test_hub,
         );
         client.retry_options = self.retry_options;
@@ -1005,6 +1029,7 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         self.client.deinit();
+        if (self.cred.last_audience) |audience| self.gpa.free(audience);
         self.transport.freeCaptured(self.gpa);
     }
 };
@@ -1205,6 +1230,38 @@ test "getEventHubProperties parses the scripted map response" {
     // The hub case carries no partition key.
     try testing.expect(capturedValue(&fixture, "partition") == null);
     try testing.expectEqual(@as(usize, 1), fixture.cred.get_count);
+}
+
+// Regression: a bare hub name audience draws status-code 401 with the
+// description `InvalidAudience` from the real service, which is what every
+// live management read hit before the connection resource landed.
+test "the management token signs for the connection resource and not for the bare hub" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const script = [_]Step{
+        .{ .attributes = &hub_attributes },
+    };
+
+    var cred: FixedCredential = .{ .gpa = gpa, .token_value = test_token };
+    defer if (cred.last_audience) |audience| gpa.free(audience);
+
+    var transport: FakeTransport = .{ .steps = &script };
+    defer transport.freeCaptured(gpa);
+
+    const client = try ManagementClient.init(
+        gpa,
+        io,
+        transport.transport(),
+        cred.credential(),
+        test_fqdn,
+        test_hub,
+    );
+    defer client.deinit();
+
+    var props = try client.getEventHubProperties(null);
+    defer props.deinit(gpa);
+
+    try testing.expectEqualStrings(test_audience, cred.last_audience.?);
 }
 
 test "getPartitionProperties parses the scripted map response" {
