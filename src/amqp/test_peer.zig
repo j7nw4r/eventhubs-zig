@@ -61,6 +61,8 @@ pub const ScriptReader = struct {
 
     const vtable: Reader.VTable = .{ .stream = stream };
 
+    /// Builds a reader over `script`. The slices borrow from the caller and
+    /// must outlive the reader.
     pub fn init(io: Io, script: []const u8, gates: []Gate) ScriptReader {
         return .{
             .interface = .{ .vtable = &vtable, .buffer = &.{}, .seek = 0, .end = 0 },
@@ -120,6 +122,8 @@ pub const FrameCounter = struct {
 
     const vtable: Writer.VTable = .{ .drain = drain, .flush = flush };
 
+    /// Builds a counting writer over `inner`. `buf` is the write buffer; it
+    /// and `inner` must outlive the writer.
     pub fn init(io: Io, inner: *Writer, gates: []Gate, buf: []u8) FrameCounter {
         return .{
             .interface = .{ .vtable = &vtable, .buffer = buf },
@@ -164,6 +168,8 @@ pub const Peer = struct {
     gates: []Gate,
     counter_buf: [4096]u8,
 
+    /// Builds the peer. The slices borrow from the caller. The call takes no
+    /// memory of its own; `ready` does the allocations.
     pub fn init(gpa: Allocator, io: Io, script: []const u8, gates: []Gate) Peer {
         return .{
             .io = io,
@@ -181,6 +187,7 @@ pub const Peer = struct {
         return .{ .reader = self.reader.ready(), .writer = &self.counter.interface };
     }
 
+    /// Frees the memory that `ready` allocated.
     pub fn deinit(self: *Peer) void {
         self.mock.deinit();
     }
@@ -278,6 +285,8 @@ pub const SentFrames = struct {
     gpa: Allocator,
     items: std.ArrayListUnmanaged(SentFrame),
 
+    /// Splits `bytes` into its frames, each holding its own copy of the
+    /// payload. The result owns its memory; free it with `deinit`.
     pub fn parse(gpa: Allocator, bytes: []const u8) !SentFrames {
         var self: SentFrames = .{ .gpa = gpa, .items = .empty };
         errdefer self.deinit();
@@ -304,6 +313,7 @@ pub const SentFrames = struct {
         return self;
     }
 
+    /// Frees every frame and payload copy that `parse` allocated.
     pub fn deinit(self: *SentFrames) void {
         for (self.items.items) |item| {
             item.frame.deinit();

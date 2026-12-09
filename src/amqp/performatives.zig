@@ -583,14 +583,17 @@ pub const Open = struct {
     /// The properties of the connection.
     properties: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Open, w: *Writer) EncodeError!void {
         return writeComposite(Open, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Open) EncodeError!usize {
         return compositeSize(Open, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Open) {
         return decodeComposite(Open, gpa, bytes);
     }
@@ -598,7 +601,9 @@ pub const Open = struct {
 
 /// Begin a session on a channel. Specification section 2.7.2.
 pub const Begin = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0011;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:begin:list";
 
     /// The channel of the remote session, when this frame answers one.
@@ -618,14 +623,17 @@ pub const Begin = struct {
     /// The properties of the session.
     properties: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Begin, w: *Writer) EncodeError!void {
         return writeComposite(Begin, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Begin) EncodeError!usize {
         return compositeSize(Begin, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Begin) {
         return decodeComposite(Begin, gpa, bytes);
     }
@@ -633,7 +641,9 @@ pub const Begin = struct {
 
 /// Attach a link to a session. Specification section 2.7.3.
 pub const Attach = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0012;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:attach:list";
 
     /// The name of the link. Mandatory.
@@ -667,14 +677,17 @@ pub const Attach = struct {
     /// The properties of the link.
     properties: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Attach, w: *Writer) EncodeError!void {
         return writeComposite(Attach, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Attach) EncodeError!usize {
         return compositeSize(Attach, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Attach) {
         return decodeComposite(Attach, gpa, bytes);
     }
@@ -682,7 +695,9 @@ pub const Attach = struct {
 
 /// Update the link state. Specification section 2.7.4.
 pub const Flow = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0013;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:flow:list";
 
     /// The transfer id that the sender expects next.
@@ -709,14 +724,17 @@ pub const Flow = struct {
     /// The properties of the frame.
     properties: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Flow, w: *Writer) EncodeError!void {
         return writeComposite(Flow, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Flow) EncodeError!usize {
         return compositeSize(Flow, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Flow) {
         return decodeComposite(Flow, gpa, bytes);
     }
@@ -724,7 +742,9 @@ pub const Flow = struct {
 
 /// Transfer a message. Specification section 2.7.5.
 pub const Transfer = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0014;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:transfer:list";
 
     /// The handle of the link that carries the transfer. Mandatory.
@@ -753,14 +773,17 @@ pub const Transfer = struct {
     /// false.
     batchable: ?bool = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Transfer, w: *Writer) EncodeError!void {
         return writeComposite(Transfer, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Transfer) EncodeError!usize {
         return compositeSize(Transfer, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Transfer) {
         return decodeComposite(Transfer, gpa, bytes);
     }
@@ -768,7 +791,9 @@ pub const Transfer = struct {
 
 /// Report a change of delivery state. Specification section 2.7.6.
 pub const Disposition = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0015;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:disposition:list";
 
     /// The role of the endpoint that sends this frame. Mandatory.
@@ -786,14 +811,17 @@ pub const Disposition = struct {
     /// false.
     batchable: ?bool = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Disposition, w: *Writer) EncodeError!void {
         return writeComposite(Disposition, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Disposition) EncodeError!usize {
         return compositeSize(Disposition, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Disposition) {
         return decodeComposite(Disposition, gpa, bytes);
     }
@@ -801,7 +829,9 @@ pub const Disposition = struct {
 
 /// Detach a link endpoint from a session. Specification section 2.7.7.
 pub const Detach = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0016;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:detach:list";
 
     /// The handle of the link. Mandatory.
@@ -812,14 +842,17 @@ pub const Detach = struct {
     /// `error`, and that word is a Zig keyword.
     error_condition: ?ErrorCondition = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Detach, w: *Writer) EncodeError!void {
         return writeComposite(Detach, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Detach) EncodeError!usize {
         return compositeSize(Detach, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Detach) {
         return decodeComposite(Detach, gpa, bytes);
     }
@@ -827,21 +860,26 @@ pub const Detach = struct {
 
 /// End a session. Specification section 2.7.8.
 pub const End = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0017;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:end:list";
 
     /// The error that caused the end. The specification names this field
     /// `error`, and that word is a Zig keyword.
     error_condition: ?ErrorCondition = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: End, w: *Writer) EncodeError!void {
         return writeComposite(End, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: End) EncodeError!usize {
         return compositeSize(End, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(End) {
         return decodeComposite(End, gpa, bytes);
     }
@@ -849,21 +887,26 @@ pub const End = struct {
 
 /// Close a connection. Specification section 2.7.9.
 pub const Close = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0018;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:close:list";
 
     /// The error that caused the close. The specification names this field
     /// `error`, and that word is a Zig keyword.
     error_condition: ?ErrorCondition = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Close, w: *Writer) EncodeError!void {
         return writeComposite(Close, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Close) EncodeError!usize {
         return compositeSize(Close, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Close) {
         return decodeComposite(Close, gpa, bytes);
     }
@@ -872,7 +915,9 @@ pub const Close = struct {
 /// The details of an error. Specification section 2.8.14. The specification
 /// names this type `error`, and that word is a Zig keyword.
 pub const ErrorCondition = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_001d;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:error:list";
 
     /// The symbol that names the error condition. Mandatory.
@@ -882,14 +927,17 @@ pub const ErrorCondition = struct {
     /// The map that carries more information about the error condition.
     info: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: ErrorCondition, w: *Writer) EncodeError!void {
         return writeComposite(ErrorCondition, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: ErrorCondition) EncodeError!usize {
         return compositeSize(ErrorCondition, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(ErrorCondition) {
         return decodeComposite(ErrorCondition, gpa, bytes);
     }
@@ -901,7 +949,9 @@ pub const ErrorCondition = struct {
 
 /// The source of the messages of a link. Specification section 3.5.3.
 pub const Source = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0028;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:source:list";
 
     /// The address of the source node. The specification gives it the type
@@ -929,14 +979,17 @@ pub const Source = struct {
     /// The extension capabilities of the source.
     capabilities: ?[]const Symbol = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Source, w: *Writer) EncodeError!void {
         return writeComposite(Source, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Source) EncodeError!usize {
         return compositeSize(Source, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Source) {
         return decodeComposite(Source, gpa, bytes);
     }
@@ -944,7 +997,9 @@ pub const Source = struct {
 
 /// The target of the messages of a link. Specification section 3.5.4.
 pub const Target = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0029;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:target:list";
 
     /// The address of the target node. The specification gives it the type
@@ -963,14 +1018,17 @@ pub const Target = struct {
     /// The extension capabilities of the target.
     capabilities: ?[]const Symbol = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Target, w: *Writer) EncodeError!void {
         return writeComposite(Target, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Target) EncodeError!usize {
         return compositeSize(Target, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Target) {
         return decodeComposite(Target, gpa, bytes);
     }
@@ -979,7 +1037,9 @@ pub const Target = struct {
 /// The state of a delivery that the receiver holds in part. Specification
 /// section 3.4.1.
 pub const Received = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0023;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:received:list";
 
     /// The number of the section that the receiver holds first. Mandatory.
@@ -987,14 +1047,17 @@ pub const Received = struct {
     /// The offset in that section. Mandatory.
     section_offset: ?u64 = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Received, w: *Writer) EncodeError!void {
         return writeComposite(Received, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Received) EncodeError!usize {
         return compositeSize(Received, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Received) {
         return decodeComposite(Received, gpa, bytes);
     }
@@ -1002,17 +1065,22 @@ pub const Received = struct {
 
 /// The accepted outcome. Specification section 3.4.2. It holds no field.
 pub const Accepted = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0024;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:accepted:list";
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Accepted, w: *Writer) EncodeError!void {
         return writeComposite(Accepted, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Accepted) EncodeError!usize {
         return compositeSize(Accepted, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Accepted) {
         return decodeComposite(Accepted, gpa, bytes);
     }
@@ -1020,21 +1088,26 @@ pub const Accepted = struct {
 
 /// The rejected outcome. Specification section 3.4.3.
 pub const Rejected = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0025;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:rejected:list";
 
     /// The error that caused the rejection. The specification names this field
     /// `error`, and that word is a Zig keyword.
     error_condition: ?ErrorCondition = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Rejected, w: *Writer) EncodeError!void {
         return writeComposite(Rejected, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Rejected) EncodeError!usize {
         return compositeSize(Rejected, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Rejected) {
         return decodeComposite(Rejected, gpa, bytes);
     }
@@ -1042,17 +1115,22 @@ pub const Rejected = struct {
 
 /// The released outcome. Specification section 3.4.4. It holds no field.
 pub const Released = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0026;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:released:list";
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Released, w: *Writer) EncodeError!void {
         return writeComposite(Released, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Released) EncodeError!usize {
         return compositeSize(Released, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Released) {
         return decodeComposite(Released, gpa, bytes);
     }
@@ -1060,7 +1138,9 @@ pub const Released = struct {
 
 /// The modified outcome. Specification section 3.4.5.
 pub const Modified = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0027;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:modified:list";
 
     /// True when the delivery attempt failed.
@@ -1070,14 +1150,17 @@ pub const Modified = struct {
     /// The annotations that the sender adds to the message.
     message_annotations: ?[]const MapEntry = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Modified, w: *Writer) EncodeError!void {
         return writeComposite(Modified, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Modified) EncodeError!usize {
         return compositeSize(Modified, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Modified) {
         return decodeComposite(Modified, gpa, bytes);
     }
@@ -1094,12 +1177,14 @@ pub const DeliveryState = union(enum) {
     released: Released,
     modified: Modified,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: DeliveryState, w: *Writer) EncodeError!void {
         switch (self) {
             inline else => |body| return writeComposite(@TypeOf(body), body, w),
         }
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: DeliveryState) EncodeError!usize {
         switch (self) {
             inline else => |body| return compositeSize(@TypeOf(body), body),
@@ -1122,6 +1207,7 @@ pub const DeliveryState = union(enum) {
         return error.Malformed;
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(DeliveryState) {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
@@ -1141,20 +1227,25 @@ pub const DeliveryState = union(enum) {
 
 /// Advertise the SASL mechanisms of the server. Specification section 5.3.3.1.
 pub const SaslMechanisms = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0040;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:sasl-mechanisms:list";
 
     /// The mechanisms that the server supports. Mandatory.
     sasl_server_mechanisms: ?[]const Symbol = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: SaslMechanisms, w: *Writer) EncodeError!void {
         return writeComposite(SaslMechanisms, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: SaslMechanisms) EncodeError!usize {
         return compositeSize(SaslMechanisms, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(SaslMechanisms) {
         return decodeComposite(SaslMechanisms, gpa, bytes);
     }
@@ -1162,7 +1253,9 @@ pub const SaslMechanisms = struct {
 
 /// Start the SASL dialog. Specification section 5.3.3.2.
 pub const SaslInit = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0041;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:sasl-init:list";
 
     /// The mechanism that the client selects. Mandatory.
@@ -1172,14 +1265,17 @@ pub const SaslInit = struct {
     /// The name of the target host.
     hostname: ?[]const u8 = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: SaslInit, w: *Writer) EncodeError!void {
         return writeComposite(SaslInit, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: SaslInit) EncodeError!usize {
         return compositeSize(SaslInit, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(SaslInit) {
         return decodeComposite(SaslInit, gpa, bytes);
     }
@@ -1187,7 +1283,9 @@ pub const SaslInit = struct {
 
 /// Report the outcome of the SASL dialog. Specification section 5.3.3.5.
 pub const SaslOutcome = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0044;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:sasl-outcome:list";
 
     /// The outcome code. Mandatory.
@@ -1195,14 +1293,17 @@ pub const SaslOutcome = struct {
     /// The data that the mechanism adds to the outcome.
     additional_data: ?Binary = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: SaslOutcome, w: *Writer) EncodeError!void {
         return writeComposite(SaslOutcome, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: SaslOutcome) EncodeError!usize {
         return compositeSize(SaslOutcome, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(SaslOutcome) {
         return decodeComposite(SaslOutcome, gpa, bytes);
     }

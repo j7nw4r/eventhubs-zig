@@ -36,6 +36,12 @@ jobs:
       - name: Check the layer purity
         run: zig build purity
 
+      - name: Check the AMQP doc comments
+        run: zig build check-amqp-docs
+
+      - name: Build the samples
+        run: zig build samples
+
       - name: Run the unit tests
         run: zig build test --summary all
 
@@ -61,6 +67,26 @@ jobs:
           AMQP_INTEROP_USER: artemis
           AMQP_INTEROP_PASSWORD: artemis
         run: zig build test-interop --summary all
+
+      # The samples prove the amqp module stands alone: each one imports the
+      # amqp module alone. The round trip attaches the receiver first, then
+      # sends one message, then lets the receiver accept it. The receiver
+      # prints the message it read, and `wait` carries its exit code into the
+      # job result.
+      - name: Build the samples
+        run: zig build samples
+
+      - name: Run the send and receive samples against Artemis
+        env:
+          AMQP_SAMPLE_USER: artemis
+          AMQP_SAMPLE_PASSWORD: artemis
+        run: |
+          queue="ci-sample-roundtrip-$(date +%s)"
+          ./zig-out/bin/amqp-receive localhost:5672 "$queue" 1 &
+          receive_pid=$!
+          sleep 5
+          ./zig-out/bin/amqp-send localhost:5672 "$queue" "hello from the CI round trip"
+          wait "$receive_pid"
 
       - name: Stop the Artemis stack
         if: always()
