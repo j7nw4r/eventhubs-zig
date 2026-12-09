@@ -36,6 +36,10 @@ pub const BatchEnvelope = event_data.BatchEnvelope;
 /// The message format that marks a batch envelope on the wire.
 pub const batch_message_format = event_data.batch_message_format;
 
+/// The Jenkins lookup3 partition-key hash and the partition index rule. The
+/// hash places a keyed event on the same partition as the other SDK clients.
+pub const partition_hash = @import("partition_hash.zig");
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
 }
@@ -45,4 +49,5 @@ test {
     _ = errors;
     _ = retry;
     _ = event_data;
+    _ = partition_hash;
 }
