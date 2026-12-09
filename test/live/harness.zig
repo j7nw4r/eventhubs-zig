@@ -42,6 +42,11 @@ pub const hub_name_var = "EVENTHUB_NAME";
 /// capability skip below.
 pub const emulator_var = "EVENTHUB_EMULATOR";
 
+/// The environment variable that marks the run as a stress run. The value
+/// `1` turns on the tests that a normal run must skip, such as the reconnect
+/// soak of design.md step 23. It carries no secret.
+pub const stress_var = "EVENTHUB_STRESS";
+
 /// The connection string and the optional hub name of one test run.
 pub const Config = struct {
     /// The connection string, owned. `deinit` erases and frees it.
@@ -116,6 +121,20 @@ pub fn isEmulator() bool {
 pub fn skipOnEmulator(comptime capability: []const u8) !void {
     if (isEmulator()) return error.SkipZigTest;
     _ = capability;
+}
+
+/// Returns true when the run asked for the stress tier, which the
+/// `EVENTHUB_STRESS=1` value marks.
+pub fn isStress() bool {
+    const value = testing.environ.getPosix(stress_var) orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+/// Skips the current test unless the run asked for the stress tier. The
+/// reconnect soak of step 23 calls this before it does any work, so a
+/// normal run stays fast.
+pub fn skipUnlessStress() !void {
+    if (!isStress()) return error.SkipZigTest;
 }
 
 // -------------------------------------------------------------------------
