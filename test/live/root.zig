@@ -11,5 +11,8 @@ test {
     _ = @import("management_test.zig");
     _ = @import("producer_test.zig");
     _ = @import("consumer_test.zig");
+    _ = @import("round_trip_test.zig");
+    _ = @import("limits_test.zig");
+    _ = @import("stress_test.zig");
     _ = @import("entra_test.zig");
 }

@@ -219,6 +219,80 @@ test "the owner level 2 receiver displaces the owner level 1 receiver" {
     }
 }
 
+test "the equal owner level receiver displaces the first and the first never silently re-attaches" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var cfg = try harness.config(gpa);
+    defer cfg.deinit(gpa);
+
+    var client = try eventhubs.Client.fromConnectionString(gpa, io, cfg.connection_string, .{});
+    defer client.deinit();
+
+    // The partition comes from the hub properties, and the owner levels
+    // stay clear of the levels of the other displacement test, so two
+    // tests never displace each other by accident.
+    var props = try client.getEventHubProperties(null);
+    defer props.deinit(gpa);
+    const partition = props.partition_ids[props.partition_ids.len - 1];
+
+    // The first receiver: owner level 5 on the partition of the default
+    // group.
+    const first = try eventhubs.PartitionReceiver.init(
+        gpa,
+        io,
+        client,
+        null,
+        partition,
+        null,
+        .{ .owner_level = 5 },
+        null,
+    );
+    defer first.deinit();
+
+    // The second receiver attaches with the same owner level. On an equal
+    // owner level the service displaces the receiver that attached first,
+    // the receiver-scale shape of the processor displacement test (epic
+    // #40, E10b).
+    const second = try eventhubs.PartitionReceiver.init(
+        gpa,
+        io,
+        client,
+        null,
+        partition,
+        null,
+        .{ .owner_level = 5 },
+        null,
+    );
+    defer second.deinit();
+
+    // The displaced receiver surfaces the terminal ConsumerDisconnected
+    // error within the bounded window.
+    var deadline_ms: i64 = 0;
+    var displaced = false;
+    while (!displaced) {
+        if (deadline_ms == 0) {
+            deadline_ms = @as(i64, @intCast(Io.Timestamp.now(io, .real).toMilliseconds())) + 30_000;
+        }
+        var batch = first.receiveBatch(1, 1000, null) catch |err| {
+            try testing.expectEqual(error.ConsumerDisconnected, err);
+            displaced = true;
+            continue;
+        };
+        batch.deinit();
+        try testing.expect(Io.Timestamp.now(io, .real).toMilliseconds() < deadline_ms);
+    }
+
+    // The displaced receiver does not silently re-attach: the next read
+    // surfaces the same terminal error, never a live stream.
+    var batch = first.receiveBatch(1, 1000, null) catch |err| {
+        try testing.expectEqual(error.ConsumerDisconnected, err);
+        return;
+    };
+    batch.deinit();
+    return error.TestUnexpectedResult;
+}
+
 test "the receiver init fails for an unknown consumer group and an unknown partition" {
     const gpa = testing.allocator;
     const io = testing.io;
