@@ -55,6 +55,14 @@ pub const batch_message_format = event_data.batch_message_format;
 /// hash places a keyed event on the same partition as the other SDK clients.
 pub const partition_hash = @import("partition_hash.zig");
 
+/// The data models of the management client: the hub properties and the
+/// partition properties.
+pub const models = @import("models.zig");
+
+/// The management client: the READ operations on the `$management` node,
+/// the transport seam, and the retry loop.
+pub const management = @import("management.zig");
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
 }
@@ -69,4 +77,6 @@ test {
     _ = cbs;
     _ = event_data;
     _ = partition_hash;
+    _ = models;
+    _ = management;
 }
