@@ -65,3 +65,51 @@ jobs:
       - name: Stop the Artemis stack
         if: always()
         run: docker compose -f docker/interop/docker-compose.yml down
+
+  emulator:
+    name: live tests against the eventhubs emulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      # The compose stack pins the emulator and Azurite images, and the
+      # readiness wait below holds the tests until the AMQP acceptor of
+      # the emulator answers.
+      - name: Start the emulator stack
+        run: docker compose -f docker/emulator/docker-compose.yml up -d
+
+      - name: Wait for the emulator AMQP port
+        run: |
+          for attempt in $(seq 1 60); do
+            if timeout 2 bash -c 'exec 3<>/dev/tcp/localhost/5672' 2>/dev/null; then
+              echo "the emulator AMQP port is open"
+              # The acceptor opens before the configured entities are
+              # created, so give the emulator a settle window.
+              sleep 10
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker/emulator/docker-compose.yml logs
+          exit 1
+
+      # The connection string carries the emulator defaults: the local
+      # endpoint, the hub from the compose config, the well-known policy
+      # name, any key value (the emulator does not check the signature),
+      # and the emulator flag that moves the client to plain TCP 5672.
+      # The secret scanner sees no secret: this key is not a credential.
+      - name: Run the live tests
+        env:
+          EVENTHUB_CONNECTION_STRING: Endpoint=sb://localhost;EntityPath=eh1;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=emulator;UseDevelopmentEmulator=true
+          EVENTHUB_NAME: eh1
+          EVENTHUB_EMULATOR: "1"
+        run: zig build test-live --summary all
+
+      - name: Stop the emulator stack
+        if: always()
+        run: docker compose -f docker/emulator/docker-compose.yml down

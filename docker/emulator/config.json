@@ -1,0 +1,19 @@
+{
+    "UserConfig": {
+        "NamespaceConfig": [
+            {
+                "Type": "EventHub",
+                "Name": "emulatorNs1",
+                "Entities": [
+                    {
+                        "Name": "eh1",
+                        "PartitionCount": "4"
+                    }
+                ]
+            }
+        ],
+        "LoggingConfig": {
+            "Type": "Console"
+        }
+    }
+}

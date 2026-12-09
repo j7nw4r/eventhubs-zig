@@ -708,11 +708,13 @@ pub const EventDataBatch = struct {
     /// `deinit`.
     path: []const u8,
 
-    /// Frees the member encodings and the path copy. The partition key
-    /// slice stays the caller's.
+    /// Frees the member encodings and the path copy, and destroys the
+    /// batch value itself, because `createBatch` allocates it. The
+    /// partition key slice stays the caller's.
     pub fn deinit(self: *EventDataBatch) void {
         self.batch.deinit();
         self.gpa.free(self.path);
+        self.gpa.destroy(self);
     }
 
     /// Returns the number of events the batch holds.
@@ -862,13 +864,17 @@ test "a rejected outcome maps through the error table" {
 
 test "tryAdd stamps a UUID v4 message id on an event that carries none" {
     const path = try testing.allocator.dupe(u8, "the-hub");
-    var batch: EventDataBatch = .{
+    // `createBatch` allocates the batch and `deinit` destroys it, so the
+    // unit test builds the batch the same way.
+    var heap = try testing.allocator.create(EventDataBatch);
+    heap.* = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .batch = event_data.Batch.init(testing.allocator, 4096, null),
         .path = path,
     };
-    defer batch.deinit();
+    defer heap.deinit();
+    const batch = heap;
 
     // The event carries no id, so tryAdd generates one.
     try testing.expect(try batch.tryAdd(.{ .body = "stamped" }));
@@ -890,13 +896,15 @@ test "tryAdd stamps a UUID v4 message id on an event that carries none" {
 
 test "an event that does not fit leaves the batch unchanged through tryAdd" {
     const path = try testing.allocator.dupe(u8, "the-hub");
-    var batch: EventDataBatch = .{
+    var heap = try testing.allocator.create(EventDataBatch);
+    heap.* = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .batch = event_data.Batch.init(testing.allocator, 100, null),
         .path = path,
     };
-    defer batch.deinit();
+    defer heap.deinit();
+    const batch = heap;
 
     try testing.expect(try batch.tryAdd(.{ .body = &([_]u8{'x'} ** 50) }));
     try testing.expect(!try batch.tryAdd(.{ .body = &([_]u8{'y'} ** 200) }));
