@@ -1,0 +1,172 @@
+# The release workflow: on a tag `v*`, run every CI tier against the tag
+# archive, then create the GitHub release. The consumption check lives
+# here, not in per-push CI, because it fetches a published archive by URL
+# and pays for a full emulator run; the rationale lives in the header of
+# scripts/consumption-check.sh.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  unit:
+    name: unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      # Actions are pinned to a commit, because a later workflow gives this
+      # repository a live Event Hubs connection string as a secret.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      - name: Check the formatting
+        run: zig build fmt
+
+      - name: Check the layer purity
+        run: zig build purity
+
+      - name: Check the AMQP doc comments
+        run: zig build check-amqp-docs
+
+      - name: Build the samples
+        run: zig build samples
+
+      - name: Run the unit tests
+        run: zig build test --summary all
+
+  interop:
+    name: amqp interop against Artemis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      # The compose stack pins the broker image, and the healthcheck waits
+      # for the AMQP acceptor before the tests run.
+      - name: Start the Artemis stack
+        run: docker compose -f docker/interop/docker-compose.yml up -d --wait
+
+      - name: Run the interoperability tests
+        env:
+          AMQP_INTEROP_ADDR: localhost:5672
+          AMQP_INTEROP_USER: artemis
+          AMQP_INTEROP_PASSWORD: artemis
+        run: zig build test-interop --summary all
+
+      - name: Stop the Artemis stack
+        if: always()
+        run: docker compose -f docker/interop/docker-compose.yml down
+
+  emulator:
+    name: live tests against the eventhubs emulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      - name: Start the emulator stack
+        run: docker compose -f docker/emulator/docker-compose.yml up -d
+
+      - name: Wait for the emulator AMQP port
+        run: |
+          for attempt in $(seq 1 60); do
+            if timeout 2 bash -c 'exec 3<>/dev/tcp/localhost/5672' 2>/dev/null; then
+              echo "the emulator AMQP port is open"
+              # The acceptor opens before the configured entities are
+              # created, so give the emulator a settle window.
+              sleep 10
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker/emulator/docker-compose.yml logs
+          exit 1
+
+      # The connection string carries the emulator defaults. The secret
+      # scanner sees no secret: this key is not a credential.
+      - name: Run the live tests
+        env:
+          EVENTHUB_CONNECTION_STRING: Endpoint=sb://localhost;EntityPath=eh1;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=emulator;UseDevelopmentEmulator=true
+          EVENTHUB_NAME: eh1
+          EVENTHUB_EMULATOR: "1"
+        run: zig build test-live --summary all
+
+      - name: Stop the emulator stack
+        if: always()
+        run: docker compose -f docker/emulator/docker-compose.yml down
+
+  consumption:
+    name: consumption check from the tag archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      # The eventhubs half of the check runs the send sample against the
+      # emulator, so the same stack and wait loop as the emulator job runs
+      # here first.
+      - name: Start the emulator stack
+        run: docker compose -f docker/emulator/docker-compose.yml up -d
+
+      - name: Wait for the emulator AMQP port
+        run: |
+          for attempt in $(seq 1 60); do
+            if timeout 2 bash -c 'exec 3<>/dev/tcp/localhost/5672' 2>/dev/null; then
+              echo "the emulator AMQP port is open"
+              sleep 10
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker/emulator/docker-compose.yml logs
+          exit 1
+
+      # The script builds two scratch consumer projects outside the repo
+      # tree, from the tag archive of this very push.
+      - name: Run the consumption check
+        env:
+          EVENTHUB_CONNECTION_STRING: Endpoint=sb://localhost;EntityPath=eh1;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=emulator;UseDevelopmentEmulator=true
+        run: ./scripts/consumption-check.sh "https://github.com/j7nw4r/eventhubs-zig/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+
+      - name: Stop the emulator stack
+        if: always()
+        run: docker compose -f docker/emulator/docker-compose.yml down
+
+  release:
+    name: create the GitHub release
+    needs: [unit, interop, emulator, consumption]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

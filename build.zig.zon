@@ -1,6 +1,6 @@
 .{
     .name = .eventhubs,
-    .version = "0.0.0",
+    .version = "1.0.0",
     .fingerprint = 0x4f8f5fc1180bc5da, // Changing this has security and trust implications.
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

@@ -750,6 +750,9 @@ const DrainOp = struct {
     /// engine gives up.
     last_error: ReceiveBatchError = error.ServiceCommunicationProblem,
 
+    /// Drain one receive window: pull deliveries up to `max_count` within
+    /// the wait budget, settle each delivery, and let the recovery engine
+    /// classify any failure through the recorded action and error.
     pub fn call(self: *DrainOp, receiver: *amqp.Receiver, episode: *recoverable.Episode) anyerror!void {
         var received: u32 = 0;
         while (received < self.max_count) {

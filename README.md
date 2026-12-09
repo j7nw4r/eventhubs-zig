@@ -32,7 +32,7 @@ The original design is in [`docs/design.md`](docs/design.md).
 | M1 | AMQP 1.0 core and interoperability tier | Complete |
 | M2 | Authentication: connection strings, SAS, CBS token refresh | Complete |
 | M3 | Clients and live tests: producer, receiver, management, recovery, emulator | Complete |
-| M4 | GA: API review, samples, documentation, 1.0.0 release | In progress |
+| M4 | GA: API review, samples, documentation, 1.0.0 release | Complete |
 
 ## Requirements and support matrix
 

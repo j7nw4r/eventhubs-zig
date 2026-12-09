@@ -166,6 +166,7 @@ pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    /// The function table of the management transport seam.
     pub const VTable = struct {
         /// Send one management request and return the decoded reply. The
         /// request borrows every slice for the duration of the call only.
