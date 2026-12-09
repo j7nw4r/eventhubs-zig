@@ -110,7 +110,7 @@ var client = try eventhubs.Client.fromConnectionString(gpa, io, conn_str, .{});
 var tail = try client.getPartitionProperties("0", null);
 defer tail.deinit(gpa);
 
-// The attach is eager: an unknown partition or consumer group fails here.
+// The attach is eager: an unknown partition fails here.
 var receiver = try eventhubs.PartitionReceiver.init(
     gpa, io, client,
     null,                        // the default consumer group, "$Default"

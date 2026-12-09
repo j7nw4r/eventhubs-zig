@@ -104,8 +104,11 @@ in CI. Three rules keep the tier honest on both targets:
   a partition id above what the config declares.
 - **Capability skips.** A test that asserts on a capability the emulator
   lacks calls `harness.skipOnEmulator` before it asserts, and the CI job
-  marks the run with `EVENTHUB_EMULATOR=1`. The known case is the
-  geo- replication assertions.
+  marks the run with `EVENTHUB_EMULATOR=1`. The known cases are the
+  geo- replication assertions and the virtual consumer group assertion:
+  the real service lets an authorized receiver attach with a consumer
+  group name it never created, and emulator 2.2.1 refuses that attach
+  with a link error.
 - **Last-enqueued tracking.** The receiver runtime-metric capability
   `com.microsoft:enable-receiver-runtime-metric` (owner decision D12) is
   honored by the emulator: the live consumer test verified it against

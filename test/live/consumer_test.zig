@@ -5,8 +5,8 @@
 //! back from the captured start position with the bodies, the order, and
 //! the system properties asserted; an owner-level displacement that maps
 //! to `ConsumerDisconnected`; and the eager attach error contract of
-//! owner decision D24 for an unknown consumer group and an unknown
-//! partition. The tests return `error.SkipZigTest` when
+//! owner decision D24 for an unknown partition, next to the virtual
+//! consumer group rule of the service. The tests return `error.SkipZigTest` when
 //! `EVENTHUB_CONNECTION_STRING` is absent, so a developer with no
 //! credentials still gets a green build. The connection string never
 //! reaches a log line or an error text.
@@ -293,7 +293,7 @@ test "the equal owner level receiver displaces the first and the first never sil
     return error.TestUnexpectedResult;
 }
 
-test "the receiver init fails for an unknown consumer group and an unknown partition" {
+test "the receiver init fails for an unknown partition" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -303,36 +303,10 @@ test "the receiver init fails for an unknown consumer group and an unknown parti
     var client = try eventhubs.Client.fromConnectionString(gpa, io, cfg.connection_string, .{});
     defer client.deinit();
 
-    // Owner decision D24: the attach is eager, so an unknown consumer
-    // group or partition fails `init` where the caller is, and never a
-    // later read.
-    const run_id = try harness.runId(gpa, io);
-    defer gpa.free(run_id);
-    const bogus_group = try std.fmt.allocPrint(
-        gpa,
-        "missing-group-{s}",
-        .{run_id},
-    );
-    defer gpa.free(bogus_group);
-
-    if (eventhubs.PartitionReceiver.init(
-        gpa,
-        io,
-        client,
-        bogus_group,
-        "0",
-        null,
-        .{},
-        null,
-    )) |receiver| {
-        receiver.deinit();
-        return error.TestUnexpectedResult;
-    } else |_| {
-        // The expected shape: the error surfaces from init.
-    }
-
-    // An unknown partition: one past the last id the management node
-    // reports, so the test never hardcodes a partition count.
+    // Owner decision D24: the attach is eager, so an unknown partition
+    // fails `init` where the caller is, and never a later read. The bogus
+    // id sits one past the last id the management node reports, so the test
+    // never hardcodes a partition count.
     var props = try client.getEventHubProperties(null);
     defer props.deinit(gpa);
     const bogus_partition = try std.fmt.allocPrint(
@@ -357,4 +331,43 @@ test "the receiver init fails for an unknown consumer group and an unknown parti
     } else |_| {
         // The expected shape: the error surfaces from init.
     }
+}
+
+// The service serves virtual consumer groups, so an authorized receiver
+// attaches with a group name that has no persisted resource:
+// https://learn.microsoft.com/azure/event-hubs/troubleshooting-guide
+// Emulator 2.2.1 refuses that attach, so the assertion runs on the real
+// service only.
+test "a never-created consumer group attaches on the real service" {
+    try harness.skipOnEmulator("virtual consumer groups");
+
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var cfg = try harness.config(gpa);
+    defer cfg.deinit(gpa);
+
+    var client = try eventhubs.Client.fromConnectionString(gpa, io, cfg.connection_string, .{});
+    defer client.deinit();
+
+    const run_id = try harness.runId(gpa, io);
+    defer gpa.free(run_id);
+    const bogus_group = try std.fmt.allocPrint(
+        gpa,
+        "missing-group-{s}",
+        .{run_id},
+    );
+    defer gpa.free(bogus_group);
+
+    const receiver = try eventhubs.PartitionReceiver.init(
+        gpa,
+        io,
+        client,
+        bogus_group,
+        "0",
+        null,
+        .{},
+        null,
+    );
+    defer receiver.deinit();
 }
