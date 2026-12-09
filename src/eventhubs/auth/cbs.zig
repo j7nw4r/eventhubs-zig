@@ -201,6 +201,7 @@ pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    /// The function table of the CBS transport seam.
     pub const VTable = struct {
         /// Send one put-token request and return the decoded reply. The
         /// request borrows the audience and the token slices for the

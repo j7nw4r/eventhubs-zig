@@ -46,6 +46,7 @@ pub const Credential = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    /// The function table of the credential interface.
     pub const VTable = struct {
         /// Sign or wrap a token for `audience`. The returned `Token.value`
         /// is allocated from `gpa`.
