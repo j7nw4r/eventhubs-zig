@@ -75,6 +75,100 @@ exe.root_module.addImport("eventhubs", eh.module("eventhubs"));
 exe.root_module.addImport("amqp", eh.module("amqp"));
 ```
 
+## Examples
+
+### Send one message with the AMQP client
+
+The `amqp` module speaks to any AMQP 1.0 peer. This program connects over TLS
+with SASL ANONYMOUS, opens a connection and a session, attaches a sending link,
+and sends one message. Tear the layers down in order: link, session,
+connection, queue memory, transport.
+
+```zig
+const std = @import("std");
+const amqp = @import("amqp");
+
+pub fn main() !void {
+    const gpa_inst = std.heap.page_allocator;
+
+    var io_threaded: std.Io.Threaded = .init(gpa_inst, .{});
+    defer io_threaded.deinit();
+    const io = io_threaded.io();
+
+    // Connect over TLS with SASL ANONYMOUS.
+    const transport = try amqp.Transport.connect(gpa_inst, io, "my-namespace.servicebus.windows.net", 5671, .{
+        .tls = .required,
+        .sasl = .anonymous,
+    });
+
+    const connection = try amqp.Connection.open(gpa_inst, io, amqp.Stream.of(transport), .{
+        .container_id = "my-client",
+    });
+
+    var session_storage: amqp.session.Storage = try .init(gpa_inst, 64);
+
+    const session = try amqp.Session.begin(connection, &session_storage, .{});
+
+    const sender = try amqp.Sender.attach(session, .{
+        .link = .{ .address = "my-queue" },
+    });
+
+    const result = try sender.send("hello from zig", .{});
+    std.debug.print("outcome: {s}\n", .{@tagName(result.outcome)});
+
+    sender.deinit();
+    session.deinit();
+    connection.deinit();
+    session_storage.deinit(gpa_inst);
+    transport.close();
+    result.deinit();
+}
+```
+
+A plain-TCP broker takes `.tls = .disabled`, and SASL PLAIN takes
+`.sasl = .{ .plain = .{ .authcid = ..., .password = ... } }`. A receiving link
+(`amqp.Receiver.attach`) and a request/response pair (`amqp.RpcLink.open`)
+sit on the same session.
+
+### Parse a connection string and build a batch
+
+The `eventhubs` module now carries the SDK foundations: the connection string
+parser, the partition-key hash, and the event and batch types. The producer and
+consumer clients land in a later milestone.
+
+```zig
+const std = @import("std");
+const eventhubs = @import("eventhubs");
+
+pub fn main() !void {
+    const gpa_inst = std.heap.page_allocator;
+
+    // Parse a connection string and resolve the hub name.
+    var conn = try eventhubs.connection_string.parse(gpa_inst,
+        "Endpoint=sb://myns.servicebus.windows.net/;EntityPath=my-hub;SharedAccessKeyName=listener;SharedAccessKey=BASE64KEY=");
+    defer conn.deinit(gpa_inst);
+    const hub = try eventhubs.connection_string.resolveHubName(conn, null);
+    std.debug.print("hub: {s}, tls: {s}\n", .{ hub, if (conn.use_tls) "on" else "off" });
+
+    // Route a keyed event the same way the other SDK clients do.
+    const hash = eventhubs.partition_hash.hash("order-42");
+    const partition = eventhubs.partition_hash.partition_index(hash, 4);
+    std.debug.print("partition: {d}\n", .{partition});
+
+    // Build a batch and take the wire envelope.
+    var batch = eventhubs.Batch.init(gpa_inst, 256 * 1024, null);
+    defer batch.deinit();
+    _ = try batch.tryAdd(.{ .body = "hello", .message_id = "1" });
+    var envelope = try batch.takeEnvelope();
+    defer envelope.deinit();
+    std.debug.print("batch envelope ready, format 0x{x}\n", .{envelope.format});
+}
+```
+
+A single-event envelope carries message format 0. A multi-event envelope marks
+delivery with `eventhubs.batch_message_format` (`0x80013700`), and the sender
+puts that format on the wire.
+
 ## Versions
 
 The two modules share one version, because a Zig package carries exactly one
