@@ -72,6 +72,10 @@ pub const client = @import("client.zig");
 /// design.md step 18.
 pub const producer = @import("producer.zig");
 
+/// The partition receiver: the eager attach, the start-position filter,
+/// the batch receive, and the resume cursor of design.md step 19.
+pub const consumer = @import("consumer.zig");
+
 /// The client facade type.
 pub const Client = client.Client;
 /// The options bag of the client facade.
@@ -82,6 +86,14 @@ pub const ProducerClient = producer.ProducerClient;
 pub const EventDataBatch = producer.EventDataBatch;
 /// The options bag of `createBatch` and `sendEvents`.
 pub const BatchOptions = producer.BatchOptions;
+/// The partition receiver type.
+pub const PartitionReceiver = consumer.PartitionReceiver;
+/// Where a partition read starts.
+pub const EventPosition = consumer.EventPosition;
+/// The options bag of `PartitionReceiver.init`.
+pub const ReceiverOptions = consumer.Options;
+/// One batch of events a receiver got back.
+pub const ReceivedEventBatch = consumer.ReceivedEventBatch;
 /// The parsed connection string type.
 pub const ConnectionString = connection_string.ConnectionString;
 /// The credential interface type.
@@ -109,4 +121,5 @@ test {
     _ = management;
     _ = client;
     _ = producer;
+    _ = consumer;
 }
