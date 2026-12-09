@@ -1382,6 +1382,7 @@ const Fixture = struct {
             io,
             self.mgmt_transport.transport(),
             FakeCredential.credential(),
+            test_fqdn,
             test_hub,
         );
         errdefer mgmt_client.deinit();

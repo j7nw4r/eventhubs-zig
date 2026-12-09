@@ -480,6 +480,7 @@ fn openClient(gpa: Allocator, io: Io, target: Target) InitError!*Client {
         io,
         mgmt_transport.transport(),
         target.credential,
+        fqdn,
         event_hub,
     );
     errdefer mgmt_client.deinit();
@@ -863,6 +864,7 @@ const Fixture = struct {
             io,
             self.mgmt_transport.transport(),
             FakeCredential.credential(),
+            test_fqdn,
             test_hub,
         );
         errdefer mgmt_client.deinit();
