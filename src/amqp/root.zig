@@ -50,6 +50,10 @@ pub const sender = @import("sender.zig");
 /// the transfer frames of section 2.7.5, and the dispositions of section 2.7.6.
 pub const receiver = @import("receiver.zig");
 
+/// The request/response pair of links: one sender and one receiver on a node
+/// address, with message-id correlation and a table of pending requests.
+pub const rpc = @import("rpc.zig");
+
 /// One AMQP 1.0 value. The decoder allocates it, and `Value.deinit` frees it.
 pub const Value = types.Value;
 
@@ -255,6 +259,18 @@ pub const StringFilter = receiver.StringFilter;
 /// The error condition symbols that the receiver layer sends.
 pub const receiver_condition = receiver.condition;
 
+/// One request/response pair of links.
+pub const RpcLink = rpc.RpcLink;
+
+/// The arguments of `RpcLink.open`.
+pub const RpcOptions = rpc.Options;
+
+/// The errors of `RpcLink.open`.
+pub const RpcOpenError = rpc.OpenError;
+
+/// The errors of `RpcLink.request`.
+pub const RequestError = rpc.RequestError;
+
 /// The version of the AMQP specification that this library speaks.
 pub const protocol_version = "1.0";
 
@@ -275,4 +291,5 @@ test {
     _ = link;
     _ = sender;
     _ = receiver;
+    _ = rpc;
 }
