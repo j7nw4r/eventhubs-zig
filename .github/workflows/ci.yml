@@ -38,3 +38,30 @@ jobs:
 
       - name: Run the unit tests
         run: zig build test --summary all
+
+  interop:
+    name: amqp interop against Artemis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # Keep this in step with .minimum_zig_version in build.zig.zon.
+          version: 0.16.0
+
+      # The compose stack pins the broker image, and the healthcheck waits
+      # for the AMQP acceptor before the tests run.
+      - name: Start the Artemis stack
+        run: docker compose -f docker/interop/docker-compose.yml up -d --wait
+
+      - name: Run the interoperability tests
+        env:
+          AMQP_INTEROP_ADDR: localhost:5672
+          AMQP_INTEROP_USER: artemis
+          AMQP_INTEROP_PASSWORD: artemis
+        run: zig build test-interop --summary all
+
+      - name: Stop the Artemis stack
+        if: always()
+        run: docker compose -f docker/interop/docker-compose.yml down
