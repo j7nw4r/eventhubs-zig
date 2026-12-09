@@ -351,6 +351,43 @@ pub const Client = struct {
         self.gpa.free(self.event_hub);
         self.credential.deinit();
     }
+
+    /// Returns the internal handles for the layers that build links on the
+    /// session of this client. See `Internals` for the ownership rules.
+    pub fn internals(self: *Client) Internals {
+        return .{
+            .gpa = self.gpa,
+            .io = self.io,
+            .session = self.session,
+            .cbs_client = self.cbs_client,
+            .fqdn = self.fqdn,
+            .event_hub = self.event_hub,
+            .credential = self.credential,
+            .closed = self.closed,
+        };
+    }
+};
+
+/// The internal handles that the producer and the receiver build on.
+///
+/// The producer client of design.md step 18 and the partition receiver of
+/// step 19 attach their links to the session of the client and authorize
+/// their audiences through its CBS client. The handles are borrows: the
+/// client owns them, and every handle dies with the client. A caller that
+/// frees the producer or the receiver must do it before the client.
+pub const Internals = struct {
+    gpa: Allocator,
+    io: Io,
+    session: *amqp.session.Session,
+    cbs_client: *cbs.CbsClient,
+    /// The fully qualified namespace. The client owns the copy.
+    fqdn: []const u8,
+    /// The name of the event hub. The client owns the copy.
+    event_hub: []const u8,
+    /// The credential of the hub. The client owns it.
+    credential: Credential,
+    /// The sticky closed flag of owner decision D26.
+    closed: bool,
 };
 
 /// The endpoint and the credential of one client, as the two entry points
