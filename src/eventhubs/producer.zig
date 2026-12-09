@@ -55,13 +55,17 @@
 //! # The retry loop
 //!
 //! The loop consumes the retry policy and the recovery action taxonomy of
-//! steps 14 and 15. A retryable failure sleeps the backoff delay and runs
-//! the send again. The reconnect actions need the recovery layer of design
-//! step 20 (issue #21); until it lands, they return the classified error.
-//! When the total elapsed budget runs out, the call returns
-//! `error.ServiceTimeout` and the diagnostic carries the
-//! delivery-may-have-occurred caveat of the errors module: the send is
-//! at-least-once, and a retry can duplicate an event.
+//! steps 14 and 15, and the recovery layer of design.md step 20: a
+//! reconnect action detaches the failed sender, drops its map entry, and
+//! re-attaches a fresh sender through the normal path, which re-authorizes
+//! the audience over CBS before the attach (the invalidation matrix of
+//! owner decision D28). A reconnect action carries no backoff; the batch
+//! is resent on the fresh link, and the at-least-once contract means a
+//! retry can duplicate an event. When the total elapsed budget runs out,
+//! the call returns `error.ServiceTimeout` and the diagnostic carries the
+//! delivery-may-have-occurred caveat of the errors module. Every give-up
+//! emits exactly one structured lifecycle event through the recoverable
+//! module (epic fold E8).
 //!
 //! # Targeting rules
 //!
@@ -83,6 +87,7 @@ const client_mod = @import("client.zig");
 const credential_mod = @import("auth/credential.zig");
 const errors = @import("errors.zig");
 const event_data = @import("event_data.zig");
+const recoverable = @import("recoverable.zig");
 const retry = @import("retry.zig");
 
 const Allocator = std.mem.Allocator;
@@ -597,16 +602,48 @@ pub const ProducerClient = struct {
         return sender;
     }
 
+    /// Recovers the send path after a link level failure: the failed
+    /// sender dies, its map entry drops, and a fresh sender attaches
+    /// through the normal path, which re-authorizes the audience over CBS
+    /// before the attach. The invalidation matrix of owner decision D28
+    /// clears the sender and session caches on every reconnect action;
+    /// the producer cache is this map entry, and the CBS re-authorization
+    /// covers the connection level clear. Returns the fresh sender.
+    fn recoverSender(self: *ProducerClient, failed: *amqp.Sender) anyerror!*amqp.Sender {
+        // Find the path the failed sender belongs to. The map key is the
+        // path the sender carries.
+        var path: []const u8 = undefined;
+        var found = false;
+        var it = self.senders.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.sender == failed) {
+                path = entry.key_ptr.*;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return failed; // The sender is not in the map: nothing to recover.
+
+        // The link is dead: the detach is best effort, and the entry dies
+        // with it. The audience stays authorized: the CBS token outlives
+        // the link, and the fresh attach re-authorizes it anyway.
+        failed.detach(.{}) catch {};
+        failed.deinit();
+        _ = self.senders.remove(path);
+        return self.senderFor(path);
+    }
+
     /// Runs one encoded send inside the standard retry loop.
     ///
     /// The loop consumes the decision of the retry module: a retryable
-    /// failure sleeps the backoff delay and runs the send again; the
-    /// reconnect actions need the recovery layer of design.md step 20 and
-    /// return the classified error until it lands; the count and the total
-    /// elapsed budget stop the loop; and a terminal failure returns the
-    /// mapped error. On budget exhaustion the diagnostic carries the
-    /// delivery-may-have-occurred caveat, because the last attempt may
-    /// still reach the service.
+    /// failure sleeps the backoff delay and runs the send again; a
+    /// reconnect action runs the recovery layer of design.md step 20, which
+    /// recreates the sender, and the batch goes out on the fresh link
+    /// without a backoff; the count and the total elapsed budget stop the
+    /// loop; and a terminal failure returns the mapped error. On budget
+    /// exhaustion the diagnostic carries the delivery-may-have-occurred
+    /// caveat, because the last attempt may still reach the service. Every
+    /// give-up emits exactly one structured lifecycle event (fold E8).
     fn sendWithRetry(
         self: *ProducerClient,
         sender: *amqp.Sender,
@@ -616,17 +653,27 @@ pub const ProducerClient = struct {
     ) anyerror!void {
         var attempt: u8 = 0;
         const start_ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var live = sender;
 
         while (true) {
             var failure: ?Failure = null;
-            if (sender.send(payload, .{ .message_format = format })) |result| {
+            if (live.send(payload, .{ .message_format = format })) |result| {
                 defer result.deinit();
                 failure = outcomeFailure(result.outcome);
             } else |err| {
-                failure = classifySendError(err, sender, payload.len);
+                failure = classifySendError(err, live, payload.len);
             }
 
-            const f = failure orelse return;
+            const f = failure orelse {
+                if (attempt > 0) recoverable.logEvent(.{
+                    .stopped = false,
+                    .retries_attempted = attempt,
+                    .elapsed_ms = @intCast(
+                        Io.Timestamp.now(self.io, .real).toMilliseconds() - start_ms,
+                    ),
+                });
+                return;
+            };
             if (diag) |d| {
                 if (f.condition) |ec| try d.fill(ec);
                 if (f.requested) |requested| d.noteSizeViolation(requested, f.max_allowed orelse 0);
@@ -643,17 +690,44 @@ pub const ProducerClient = struct {
                     self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake) catch {};
                     attempt += 1;
                 },
-                // The reconnect actions need the recovery layer of design.md
-                // step 20 (issue #21). Until it lands, they surface the
-                // classified error instead of re-attaching.
-                .recover, .retries_exhausted => return f.err,
+                // The recovery layer of design.md step 20: the failed
+                // sender dies and a fresh one attaches, with no backoff.
+                // The batch is resent on the fresh link; at-least-once
+                // means a retry can duplicate an event.
+                .recover => {
+                    live = try self.recoverSender(live);
+                    attempt += 1;
+                },
+                .retries_exhausted => {
+                    recoverable.logEvent(.{
+                        .stopped = true,
+                        .stop_reason = .retries_exhausted,
+                        .retries_attempted = attempt,
+                        .elapsed_ms = elapsed_ms,
+                    });
+                    return f.err;
+                },
                 .budget_exhausted => {
+                    recoverable.logEvent(.{
+                        .stopped = true,
+                        .stop_reason = .elapsed_budget_exhausted,
+                        .retries_attempted = attempt,
+                        .elapsed_ms = elapsed_ms,
+                    });
                     if (diag) |d| {
                         try d.description.appendSlice(d.gpa, errors.delivery_may_have_occurred_note);
                     }
                     return error.ServiceTimeout;
                 },
-                .terminal => return f.err,
+                .terminal => {
+                    recoverable.logEvent(.{
+                        .stopped = true,
+                        .stop_reason = .non_recoverable,
+                        .retries_attempted = attempt,
+                        .elapsed_ms = elapsed_ms,
+                    });
+                    return f.err;
+                },
             }
         }
     }

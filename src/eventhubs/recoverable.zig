@@ -114,6 +114,15 @@ pub const LifecycleEvent = struct {
     elapsed_ms: u64 = 0,
 };
 
+/// Emit one structured lifecycle event through `std.log`. The send and
+/// receive paths of the producer and consumer use it for their give-up and
+/// success events, so every path emits the same event shape. A caller that
+/// installs a callback on a `Recoverable` holder takes over the events of
+/// its own loop; these free functions cover the embedded loops.
+pub fn logEvent(event: LifecycleEvent) void {
+    defaultLog(undefined, event);
+}
+
 /// The default sink: the events go to `std.log`. The caller installs its
 /// own callback through `Config.on_event` to take over.
 fn defaultLog(ctx: *anyopaque, event: LifecycleEvent) void {
