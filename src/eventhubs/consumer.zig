@@ -52,6 +52,24 @@
 //! deliberate divergence from the Rust SDK, where a receive timeout is a
 //! terminal stream error.
 //!
+//! # The recovery path
+//!
+//! The drain runs inside the recovery engine of design.md step 20
+//! (`recoverable.zig`). A link level failure classifies through the
+//! recovery action taxonomy: a terminal failure surfaces without retry, and
+//! a reconnect action re-attaches the link with the source filter rewritten
+//! from the tracked cursor and resumes the drain. The episode rules of
+//! owner decision D18 apply: the delivery wait is excluded from the total
+//! elapsed budget, a failure after a ten second healthy wait resets the
+//! episode, and every receive call gets a fresh budget. The engine emits
+//! the structured lifecycle events of fold E8: one terminal event per
+//! give-up and one info event on a success after retries.
+//!
+//! Events that the drain settled before a failure are lost with it: the
+//! link settles on receipt, and the delivery model is at-most-once per
+//! in-flight window. The re-attach resumes after the cursor, so no event
+//! is re-read.
+//!
 //! # The resume cursor
 //!
 //! The receiver tracks its current position so that the recovery layer of
@@ -75,7 +93,8 @@
 //! receiver walks the condition of the link failure and maps it to
 //! `error.ConsumerDisconnected`. The error is terminal: the recovery layer
 //! must never retry a stolen receiver (fold r-receiver F6; step 20 owns
-//! the recovery side).
+//! the recovery side, and the receive path override in `receiveAction`
+//! makes the displacement terminal on this path).
 //!
 //! # Ownership
 //!
@@ -90,6 +109,7 @@ const client_mod = @import("client.zig");
 const credential_mod = @import("auth/credential.zig");
 const errors = @import("errors.zig");
 const event_data = @import("event_data.zig");
+const recoverable = @import("recoverable.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -345,6 +365,12 @@ pub const PartitionReceiver = struct {
     /// the detach, and a second `close` is a no-op.
     closed: std.atomic.Value(bool),
 
+    /// The attach options the recovery re-attach reuses.
+    options: Options = .{},
+    /// The start position the receiver was built with. The recovery
+    /// re-attach falls back to it when no event carried a position yet.
+    initial_position: EventPosition = .latest,
+
     /// The kind of the tracked resume position.
     position_kind: PositionKind = .none,
     /// The tracked offset, exclusive. The receiver owns the copy.
@@ -437,6 +463,8 @@ pub const PartitionReceiver = struct {
             .shim = shim,
             .track_last_enqueued = options.track_last_enqueued,
             .closed = .init(false),
+            .options = options,
+            .initial_position = position,
         };
         return self;
     }
@@ -512,62 +540,46 @@ pub const PartitionReceiver = struct {
         if (self.client.internals().closed) return error.ClientClosed;
         if (self.receiver.failure() != null) return self.receiveFailed(diag);
 
-        var deliveries: std.ArrayListUnmanaged(amqp.Delivery) = .empty;
-        var events: std.ArrayListUnmanaged(event_data.ReceivedEventData) = .empty;
-        // Every error exit frees the deliveries collected so far. The
-        // success path moves both buffers out of the lists with
-        // `toOwnedSlice`, so the defers below find them empty and free
-        // nothing.
-        errdefer {
-            for (deliveries.items) |delivery| delivery.deinit();
-            deliveries.deinit(self.gpa);
-            events.deinit(self.gpa);
-        }
+        // The drain runs inside the recovery engine of design.md step 20.
+        // A link level failure classifies through the recovery action
+        // taxonomy: a terminal failure surfaces without retry, and a
+        // reconnect action re-attaches with the source filter rewritten
+        // from the tracked cursor and resumes the drain. The episode rules
+        // of owner decision D18 apply: the delivery wait is excluded from
+        // the budget, a failure after a healthy wait resets the episode,
+        // and every receive call gets a fresh budget.
+        var state = DrainState{};
+        errdefer state.free(self.gpa);
 
-        var last_enqueued: ?event_data.LastEnqueuedProperties = null;
-        var received: u32 = 0;
+        var op = DrainOp{
+            .rcv = self,
+            .max_count = max_count,
+            .max_wait_ms = max_wait_ms,
+            .diag = diag,
+            .state = &state,
+        };
+        var factory_ctx = ReceiverFactoryCtx{ .rcv = self };
+        var engine = recoverable.Recoverable(amqp.Receiver).init(
+            recoverable.systemConfig(&self.io),
+            self.io,
+            &factory_ctx,
+            createReceiverLink,
+            null,
+            null,
+        );
+        // The live link is the first acquisition: the engine starts from
+        // it instead of re-attaching.
+        engine.current = self.receiver;
 
-        while (received < max_count) {
-            // The wait belongs to the first event only; the rest of the
-            // window drains without a wait.
-            const timeout: Io.Timeout = if (received == 0)
-                .{ .duration = .{ .raw = .fromMilliseconds(@intCast(max_wait_ms)), .clock = .awake } }
-            else
-                .{ .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake } };
+        engine.run(DrainOp, &op, classifyDrain, &op, .receive) catch |err| {
+            return mapReceiveError(err, &op);
+        };
 
-            const delivery = self.receiver.receive(timeout) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                return self.receiveFailed(diag);
-            } orelse break;
-
-            // A delivery that becomes ready after close is discarded, not
-            // surfaced.
-            if (self.closed.load(.acquire)) {
-                delivery.deinit();
-                return error.ReceiverClosed;
-            }
-
-            if (self.track_last_enqueued) {
-                last_enqueued = event_data.LastEnqueuedProperties
-                    .fromDeliveryAnnotations(delivery.message);
-            }
-
-            const event = event_data.ReceivedEventData.fromMessage(delivery.message) catch |err| {
-                delivery.deinit();
-                return err;
-            };
-            self.updatePosition(event);
-
-            deliveries.append(self.gpa, delivery) catch return error.OutOfMemory;
-            events.append(self.gpa, event) catch return error.OutOfMemory;
-            received += 1;
-        }
-
-        const owned_events = try events.toOwnedSlice(self.gpa);
-        const owned_deliveries = try deliveries.toOwnedSlice(self.gpa);
+        const owned_events = try state.events.toOwnedSlice(self.gpa);
+        const owned_deliveries = try state.deliveries.toOwnedSlice(self.gpa);
         return .{
             .events = owned_events,
-            .last_enqueued = last_enqueued,
+            .last_enqueued = state.last_enqueued,
             .deliveries = owned_deliveries,
             .gpa = self.gpa,
         };
@@ -644,7 +656,192 @@ pub const PartitionReceiver = struct {
         // rule that a displaced receiver is terminal.
         return errors.classifyError(condition);
     }
+
+    /// Classifies the current link failure for the recovery layer. The
+    /// receive-path override of the taxonomy: `amqp:link:stolen` is
+    /// terminal, so a displaced receiver surfaces
+    /// `error.ConsumerDisconnected` instead of silently re-attaching. The
+    /// condition check reads the link failure condition directly: the Zig
+    /// error model has no wrapper chains, so the condition the link
+    /// reports is the condition that arrived (wrapper discipline of step
+    /// 14). A failure that carries no condition is a transport level
+    /// failure and reconnects the link.
+    fn receiveAction(self: *PartitionReceiver) errors.RecoveryAction {
+        // An explicit close ends all recovery (owner decision D26): a
+        // closed receiver never re-attaches.
+        if (self.closed.load(.acquire)) return .terminal;
+        const failure = self.receiver.failure() orelse return .reconnect_link;
+        const symbol = failure.condition orelse return .reconnect_link;
+        const cond = errors.conditionFromSymbol(symbol);
+        if (cond == .link_stolen) return .terminal;
+        return errors.recoverAction(cond);
+    }
+
+    /// Re-attaches the receiving link after a recovery action, with the
+    /// source filter rewritten from the tracked cursor: the offset,
+    /// exclusive, is preferred; the sequence number, exclusive, comes
+    /// next; and when no event carried a position, the start position the
+    /// receiver was built with is retained. The dead link dies first, on a
+    /// best-effort basis. The CBS audience stays authorized for the life
+    /// of the receiver, so the re-attach does not re-authorize it.
+    fn reattachForRecovery(self: *PartitionReceiver) anyerror!*amqp.Receiver {
+        const intern = self.client.internals();
+        if (intern.closed) return error.ClientClosed;
+
+        // The dead link: the detach is best effort. The local free waits
+        // for the fresh attach, so a re-attach that fails leaves the old
+        // value valid and the teardown path safe.
+        self.receiver.detach(.{}) catch {};
+
+        // The source filter is rewritten from the cursor on every attach,
+        // so the resume position survives the recovery.
+        const position = self.currentPosition() orelse self.initial_position;
+        const filter = try filterExpression(self.gpa, position);
+        const receiver = attachReceiver(.{
+            .session = intern.session,
+            .source = self.source,
+            .identifier = self.identifier,
+            .filter_expression = filter,
+            .options = self.options,
+        }) catch |err| {
+            self.gpa.free(filter);
+            return err;
+        };
+        self.gpa.free(filter);
+
+        const dead = self.receiver;
+        dead.deinit();
+        self.receiver = receiver;
+        return receiver;
+    }
 };
+
+// -------------------------------------------------------------------------
+// The recovery internals of the receive path
+// -------------------------------------------------------------------------
+
+/// The drain accumulators of one `receiveBatch` call. The error exits free
+/// them; the success path moves both buffers out with `toOwnedSlice`.
+const DrainState = struct {
+    deliveries: std.ArrayListUnmanaged(amqp.Delivery) = .empty,
+    events: std.ArrayListUnmanaged(event_data.ReceivedEventData) = .empty,
+    last_enqueued: ?event_data.LastEnqueuedProperties = null,
+
+    /// Frees the deliveries collected so far and the two buffers.
+    fn free(self: *DrainState, gpa: Allocator) void {
+        for (self.deliveries.items) |delivery| delivery.deinit();
+        self.deliveries.deinit(gpa);
+        self.events.deinit(gpa);
+    }
+};
+
+/// The drain operation the recovery engine runs. One `call` drains the
+/// window on the live link; a failure records its mapped error and recovery
+/// action, and the engine decides whether to re-attach or surface.
+const DrainOp = struct {
+    rcv: *PartitionReceiver,
+    max_count: u32,
+    max_wait_ms: u64,
+    diag: ?*errors.Diagnostic,
+    state: *DrainState,
+    /// The recovery action of the last failure, read by `classifyDrain`.
+    recorded: errors.RecoveryAction = .terminal,
+    /// The mapped error of the last failure, what the caller sees when the
+    /// engine gives up.
+    last_error: ReceiveBatchError = error.ServiceCommunicationProblem,
+
+    pub fn call(self: *DrainOp, receiver: *amqp.Receiver, episode: *recoverable.Episode) anyerror!void {
+        var received: u32 = 0;
+        while (received < self.max_count) {
+            // The wait belongs to the first event only; the rest of the
+            // window drains without a wait.
+            const timeout: Io.Timeout = if (received == 0)
+                .{ .duration = .{ .raw = .fromMilliseconds(@intCast(self.max_wait_ms)), .clock = .awake } }
+            else
+                .{ .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake } };
+
+            const wait_start = Io.Timestamp.now(self.rcv.io, .real).toMilliseconds();
+            const delivery = receiver.receive(timeout) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                // Map the failure for the caller and classify it for the
+                // engine: a terminal failure surfaces, a reconnect
+                // re-attaches with the cursor filter.
+                self.last_error = self.rcv.receiveFailed(self.diag);
+                self.recorded = self.rcv.receiveAction();
+                return self.last_error;
+            } orelse break;
+
+            // The delivery wait is excluded from the receive budget
+            // (owner decision D18).
+            if (received == 0) {
+                const wait_end = Io.Timestamp.now(self.rcv.io, .real).toMilliseconds();
+                episode.addDeliveryWait(@intCast(wait_end -| wait_start));
+            }
+
+            // A delivery that becomes ready after close is discarded, not
+            // surfaced.
+            if (self.rcv.closed.load(.acquire)) {
+                delivery.deinit();
+                self.last_error = error.ReceiverClosed;
+                self.recorded = .terminal;
+                return error.ReceiverClosed;
+            }
+
+            if (self.rcv.track_last_enqueued) {
+                self.state.last_enqueued = event_data.LastEnqueuedProperties
+                    .fromDeliveryAnnotations(delivery.message);
+            }
+
+            const event = event_data.ReceivedEventData.fromMessage(delivery.message) catch |err| {
+                delivery.deinit();
+                self.last_error = err;
+                self.recorded = .terminal;
+                return err;
+            };
+            self.rcv.updatePosition(event);
+
+            self.state.deliveries.append(self.rcv.gpa, delivery) catch return error.OutOfMemory;
+            self.state.events.append(self.rcv.gpa, event) catch return error.OutOfMemory;
+            received += 1;
+        }
+    }
+};
+
+/// The classify function the engine calls: it reads the action the drain
+/// operation recorded for the failure it just hit.
+fn classifyDrain(ctx: *anyopaque, err: anyerror) errors.RecoveryAction {
+    // The classify function reads the action the operation recorded; the
+    // raw error value is only a hint.
+    _ = @errorName(err);
+    const op: *DrainOp = @ptrCast(@alignCast(ctx));
+    return op.recorded;
+}
+
+/// Maps the engine error of a give-up to the caller error. The budget
+/// exhaustion is the service timeout; every other give-up surfaces the
+/// error the drain operation recorded.
+fn mapReceiveError(err: anyerror, op: *const DrainOp) ReceiveBatchError {
+    if (err == error.RecoveryBudgetExhausted) return error.ServiceTimeout;
+    if (err == error.ClientClosed) return error.ClientClosed;
+    return op.last_error;
+}
+
+/// The factory context of the recovery re-attach.
+const ReceiverFactoryCtx = struct {
+    rcv: *PartitionReceiver,
+};
+
+/// The recovery factory: re-attaches the receiving link with the source
+/// filter rewritten from the tracked cursor. The dead link dies first, on a
+/// best-effort basis.
+fn createReceiverLink(ctx: *anyopaque) anyerror!*amqp.Receiver {
+    const c: *ReceiverFactoryCtx = @ptrCast(@alignCast(ctx));
+    return c.rcv.reattachForRecovery();
+}
+
+// -------------------------------------------------------------------------
+// The receive-path classification override
+// -------------------------------------------------------------------------
 
 /// The options of `init`.
 pub const Options = struct {

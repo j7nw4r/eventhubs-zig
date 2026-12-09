@@ -80,6 +80,11 @@ pub const producer = @import("producer.zig");
 /// the batch receive, and the resume cursor of design.md step 19.
 pub const consumer = @import("consumer.zig");
 
+/// The recovery layer: the generic `Recoverable(T)` holder, the
+/// invalidation matrix, the receive episode rules, and the structured
+/// recovery lifecycle logging of design.md step 20.
+pub const recoverable = @import("recoverable.zig");
+
 /// The client facade type.
 pub const Client = client.Client;
 /// The options bag of the client facade.
@@ -127,4 +132,5 @@ test {
     _ = client;
     _ = producer;
     _ = consumer;
+    _ = recoverable;
 }
