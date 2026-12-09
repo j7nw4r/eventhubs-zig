@@ -73,10 +73,50 @@ pub fn build(b: *std.Build) void {
     );
     live_step.dependOn(&b.addRunArtifact(live_tests).step);
 
+    // zig build samples: compiles the sample programs, and each run step
+    // runs one. The samples are the code of the README quickstart, so a
+    // broken sample fails CI (docs/design.md step 25).
+    const send_sample = b.addExecutable(.{
+        .name = "eventhubs-send-sample",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("samples/eventhubs/send.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "eventhubs", .module = eventhubs_mod }},
+        }),
+    });
+    const receive_sample = b.addExecutable(.{
+        .name = "eventhubs-receive-sample",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("samples/eventhubs/receive.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "eventhubs", .module = eventhubs_mod }},
+        }),
+    });
+
+    const samples_step = b.step("samples", "Build the sample programs");
+    samples_step.dependOn(&b.addInstallArtifact(send_sample, .{}).step);
+    samples_step.dependOn(&b.addInstallArtifact(receive_sample, .{}).step);
+
+    const run_send = b.addRunArtifact(send_sample);
+    const run_send_step = b.step(
+        "run-sample-send",
+        "Run the Event Hubs send sample",
+    );
+    run_send_step.dependOn(&run_send.step);
+
+    const run_receive = b.addRunArtifact(receive_sample);
+    const run_receive_step = b.step(
+        "run-sample-receive",
+        "Run the Event Hubs receive sample",
+    );
+    run_receive_step.dependOn(&run_receive.step);
+
     // zig build fmt: the format check that CI runs. Add each new top-level
     // source directory to this list, or its files escape the check.
     const fmt_check = b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "src", "test" },
+        .paths = &.{ "build.zig", "build.zig.zon", "src", "test", "samples" },
         .check = true,
     });
     const fmt_step = b.step("fmt", "Make sure the source is formatted");
