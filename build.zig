@@ -113,6 +113,35 @@ pub fn build(b: *std.Build) void {
     );
     run_receive_step.dependOn(&run_receive.step);
 
+    // The amqp samples import the amqp module alone, which is the proof
+    // that the module stands on its own. They join the samples step above.
+    const sample_names = .{ "send", "receive" };
+    inline for (sample_names) |name| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("amqp-{s}", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("samples/amqp/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "amqp", .module = amqp_mod }},
+            }),
+        });
+        samples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
+
+    // zig build check-amqp-docs: the doc-comment rule. Every pub fn and pub
+    // const in the files that src/amqp/root.zig exports must carry a /// doc
+    // comment line above it.
+    const check_docs = b.addSystemCommand(&.{"sh"});
+    check_docs.addFileArg(b.path("scripts/check-amqp-docs.sh"));
+    check_docs.has_side_effects = true;
+
+    const docs_step = b.step(
+        "check-amqp-docs",
+        "Make sure every public amqp declaration carries a doc comment",
+    );
+    docs_step.dependOn(&check_docs.step);
+
     // zig build fmt: the format check that CI runs. Add each new top-level
     // source directory to this list, or its files escape the check.
     const fmt_check = b.addFmt(.{

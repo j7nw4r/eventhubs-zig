@@ -127,7 +127,9 @@ const body_order: u8 = 5;
 
 /// The transport headers of a message. Specification section 3.2.1.
 pub const Header = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0070;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:header:list";
 
     /// True when the message is durable. Default false.
@@ -142,14 +144,17 @@ pub const Header = struct {
     /// The number of earlier delivery attempts that failed. Default 0.
     delivery_count: ?u32 = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Header, w: *Writer) EncodeError!void {
         return performatives.writeComposite(Header, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Header) EncodeError!usize {
         return performatives.compositeSize(Header, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Header) {
         return performatives.decodeComposite(Header, gpa, bytes);
     }
@@ -157,7 +162,9 @@ pub const Header = struct {
 
 /// The immutable properties of a message. Specification section 3.2.4.
 pub const Properties = struct {
+    /// The type code of the descriptor of this described type.
     pub const descriptor_code: u64 = 0x0000_0000_0000_0073;
+    /// The name of the descriptor of this described type.
     pub const descriptor_name = "amqp:properties:list";
 
     /// The id of the message. The specification allows a ulong, a uuid, a
@@ -188,14 +195,17 @@ pub const Properties = struct {
     /// The group to send an answer to.
     reply_to_group_id: ?[]const u8 = null,
 
+    /// Writes the AMQP 1.0 encoding of this value to `w`. The writer keeps no reference to the value, so `w` must outlive the call.
     pub fn encode(self: Properties, w: *Writer) EncodeError!void {
         return performatives.writeComposite(Properties, self, w);
     }
 
+    /// Returns the number of bytes that `encode` writes for this value. The call allocates nothing.
     pub fn encodedSize(self: Properties) EncodeError!usize {
         return performatives.compositeSize(Properties, self);
     }
 
+    /// Reads one value from `bytes`. The result owns the memory it decodes into, which lives in the allocator `gpa` names. The caller frees it with that allocator.
     pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!Decoded(Properties) {
         return performatives.decodeComposite(Properties, gpa, bytes);
     }
