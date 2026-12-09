@@ -123,10 +123,12 @@ pub fn main() !void {
         "SharedAccessKeyName=listener;SharedAccessKey=BASE64KEY=");
     defer conn.deinit(gpa);
     const hub = try eventhubs.connection_string.resolveHubName(conn, null);
+    std.debug.print("hub: {s}\n", .{hub});
 
     // Which partition a partition key lands on, matching .NET, Python, and Java.
     const hash = eventhubs.partition_hash.hash("order-42");
     const partition = eventhubs.partition_hash.partition_index(hash, 4);
+    std.debug.print("partition: {d}\n", .{partition});
 
     // A size-checked batch; takeEnvelope() produces the wire message.
     var batch = eventhubs.Batch.init(gpa, 256 * 1024, null);
