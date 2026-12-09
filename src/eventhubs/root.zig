@@ -30,6 +30,10 @@ pub const credential = @import("auth/credential.zig");
 /// the pre-formed signature credential.
 pub const sas = @import("auth/sas.zig");
 
+/// The CBS authorization layer: the put-token request over the `$cbs` node,
+/// the transport seam, and the token refresh manager.
+pub const cbs = @import("auth/cbs.zig");
+
 /// The Event Hubs event types and the batch envelope. This file holds every
 /// vendor name in the SDK, which is what keeps the `amqp` module clean.
 pub const event_data = @import("event_data.zig");
@@ -62,6 +66,7 @@ test {
     _ = connection_string;
     _ = credential;
     _ = sas;
+    _ = cbs;
     _ = event_data;
     _ = partition_hash;
 }
