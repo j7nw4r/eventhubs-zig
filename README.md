@@ -23,18 +23,29 @@ the attach handshake through `amqp.Connection`, `amqp.Session`, and
 the outcome. `amqp.Receiver` attaches a receiving link with caller-supplied
 source filters, grants credit, joins the transfer frames of one delivery into
 one message, and reports the outcome of each unsettled delivery with an accept,
-a release, a reject, or a modify. Do not use this package in production until
-version 1.0.0.
+a release, a reject, or a modify. `amqp.RpcLink` pairs a sender and a receiver
+over one node address, correlates concurrent requests by message id, and times
+out cleanly.
+
+On the Event Hubs side, the `eventhubs` module now carries the foundations: the
+error model and the condition inventory through `eventhubs.errors`, the retry
+policy and the recovery action taxonomy through `eventhubs.retry`, the event
+types and the batch envelope through `eventhubs.event_data`, the connection
+string parser and the SAS signer, and the Jenkins lookup3 partition-key hash
+that places a keyed event on the same partition as the other SDK clients.
+Do not use this package in production until version 1.0.0.
 
 Track the work in [issue #1](https://github.com/j7nw4r/eventhubs-zig/issues/1).
-Read [`docs/design.md`](docs/design.md) for the full design.
+Read [issue #40](https://github.com/j7nw4r/eventhubs-zig/issues/40) for the
+full Rust SDK parity plan. Read [`docs/design.md`](docs/design.md) for the
+original design.
 
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Bootstrap: the two modules, the test steps, and CI | Complete |
-| M1 | AMQP 1.0 core: codec, framing, transport, connection, session, links, interoperability tier | In progress |
-| M2 | Authentication: connection strings, SAS signing, CBS token refresh | Not started |
-| M3 | Clients and live tests: producer, receiver, management, recovery, emulator tier | Not started |
+| M1 | AMQP 1.0 core: codec, framing, transport, connection, session, links, interoperability tier | Complete |
+| M2 | Authentication: connection strings, SAS signing, CBS token refresh | In progress (parser and SAS signer done; CBS next) |
+| M3 | Clients and live tests: producer, receiver, management, recovery, emulator tier | In progress (error model, retry, event types, and the batch envelope done) |
 | M4 | GA: API review, samples, documentation, the 1.0.0 release | Not started |
 
 ## Requirements
@@ -83,12 +94,32 @@ This keeps the `amqp` module honest as a general-purpose library.
 ## Development
 
 ```
-zig build test      # run the unit tests of both modules
-zig build fmt       # make sure the source is formatted
-zig build purity    # make sure the amqp module stays vendor free
+zig build test          # run the unit tests of both modules
+zig build test-interop  # run the AMQP interoperability tests against Artemis
+zig build fmt           # make sure the source is formatted
+zig build purity        # make sure the amqp module stays vendor free
 ```
 
-CI runs all three steps on `ubuntu-latest` and on `macos-latest`.
+CI runs all of these on `ubuntu-latest` and on `macos-latest`, and a Linux job
+runs the interop tier against an ActiveMQ Artemis container on every push.
+
+### The interoperability tier
+
+`zig build test-interop` proves the `amqp` module is a real AMQP 1.0 client and
+not an Event Hubs transport with a general name. It imports the `amqp` module
+alone and runs against Apache ActiveMQ Artemis over plain TCP with SASL PLAIN:
+open and close, heartbeats past the negotiated idle timeout, a 50 message round
+trip with properties, an explicit reject, and a multi-frame message in each
+direction. Start the broker with:
+
+```
+docker compose -f docker/interop/docker-compose.yml up -d
+AMQP_INTEROP_ADDR=localhost:5672 AMQP_INTEROP_USER=artemis \
+AMQP_INTEROP_PASSWORD=artemis zig build test-interop
+```
+
+Every test returns `error.SkipZigTest` when the variables are absent, so a
+developer with no Docker still gets a green build.
 
 ### The live tests
 
