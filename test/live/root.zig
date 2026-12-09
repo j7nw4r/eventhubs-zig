@@ -10,4 +10,5 @@ test {
     _ = @import("harness.zig");
     _ = @import("management_test.zig");
     _ = @import("producer_test.zig");
+    _ = @import("consumer_test.zig");
 }
