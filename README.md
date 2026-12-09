@@ -15,10 +15,12 @@ library. The package ships two modules:
 The AMQP 1.0 client is feature-complete for its 1.0.0 scope and proven against
 a real broker: codec, framing, TLS and SASL transport, connection, session,
 sender and receiver links with flow control and dispositions, and
-request/response pairs. The Event Hubs module has its foundations in place
-(connection strings, SAS signing, error and retry model, event and batch
-types); the producer, consumer, management, and recovery clients are in
-progress.
+request/response pairs. The Event Hubs module is functionally complete for
+its GA scope: connection strings, SAS and Entra ID credentials, CBS token
+refresh, the producer, the partition consumer, the management client, the
+error and retry model, and the recovery layer are all in, and the live suite
+runs against the emulator on every push. What remains for 1.0.0 is the API
+review, the GA release machinery, and live-suite hardening.
 
 Track the work in [issue #1](https://github.com/j7nw4r/eventhubs-zig/issues/1)
 and the [Rust SDK parity plan](https://github.com/j7nw4r/eventhubs-zig/issues/40).
@@ -28,14 +30,19 @@ The original design is in [`docs/design.md`](docs/design.md).
 |---|---|---|
 | M0 | Bootstrap: modules, test steps, CI | Complete |
 | M1 | AMQP 1.0 core and interoperability tier | Complete |
-| M2 | Authentication: connection strings, SAS, CBS token refresh | In progress |
-| M3 | Clients and live tests: producer, receiver, management, recovery, emulator | In progress |
-| M4 | GA: API review, samples, documentation, 1.0.0 release | Not started |
+| M2 | Authentication: connection strings, SAS, CBS token refresh | Complete |
+| M3 | Clients and live tests: producer, receiver, management, recovery, emulator | Complete |
+| M4 | GA: API review, samples, documentation, 1.0.0 release | In progress |
 
-## Requirements
+## Requirements and support matrix
 
-- Zig 0.16.0 (pinned via `.minimum_zig_version` in `build.zig.zon`)
-- macOS or Linux (Windows is out of scope at 1.0.0)
+| Item | Support |
+|---|---|
+| Zig | 0.16.0 (pinned via `.minimum_zig_version` in `build.zig.zon`) |
+| Operating systems | macOS, Linux (Windows is out of scope at 1.0.0) |
+| AMQP scope | SASL ANONYMOUS and PLAIN, TLS and plain TCP, sender/receiver/RPC links, heartbeats, flow control |
+| Event Hubs scope | SAS connection strings, pre-formed signatures, Entra ID tokens, producers, partition consumers, management reads, retry and recovery, the emulator |
+| Out at 1.0.0 | buffered producer, event processor and checkpoint store, custom endpoints (AMQP proxies), idempotent publishing, OTel/metrics; see the [epic](https://github.com/j7nw4r/eventhubs-zig/issues/40) for the post-GA plan |
 
 ## Installation
 
@@ -59,6 +66,100 @@ Both modules share one version, because a Zig package carries exactly one.
 A breaking change in either module bumps the major version.
 
 ## Examples
+
+The snippets below are the sample programs themselves: the Event Hubs
+snippets are [`samples/eventhubs/send.zig`](samples/eventhubs/send.zig) and
+[`samples/eventhubs/receive.zig`](samples/eventhubs/receive.zig), trimmed
+for reading. `zig build samples` compiles every sample in CI, so a snippet
+that stops compiling fails the build. The Rust SDK compiles its doc
+snippets with the crate; this repo keeps the snippets in sync with the
+sample sources by hand and says so here.
+
+### Send a batch and receive from a partition (Event Hubs)
+
+Connect with a connection string, build a size-checked batch, and send it:
+
+```zig
+const conn_str = init.environ_map.get("EVENTHUB_CONNECTION_STRING") orelse return;
+
+var client = try eventhubs.Client.fromConnectionString(gpa, io, conn_str, .{});
+var producer = try eventhubs.ProducerClient.init(gpa, io, client);
+
+// Build one size-checked batch and add three events. An event without a
+// message id gets an auto-generated UUID v4.
+var batch = try producer.createBatch(.{}, null);
+defer batch.deinit();
+for (0..3) |i| {
+    const body = try std.fmt.allocPrint(gpa, "hello from eventhubs-zig #{d}", .{i});
+    defer gpa.free(body);
+    if (!try batch.tryAdd(.{ .body = body })) return error.MessageSizeExceeded;
+}
+
+// The send runs inside the retry loop; a rejected, modified, or released
+// outcome surfaces as an error.
+try producer.send(batch, null);
+```
+
+Then capture the tail of one partition and read what arrives after it:
+
+```zig
+var client = try eventhubs.Client.fromConnectionString(gpa, io, conn_str, .{});
+
+// Capture the tail before the read starts, so the read sees only what
+// arrives after the open, not the retention backlog.
+var tail = try client.getPartitionProperties("0", null);
+defer tail.deinit(gpa);
+
+// The attach is eager: an unknown partition or consumer group fails here.
+var receiver = try eventhubs.PartitionReceiver.init(
+    gpa, io, client,
+    null,                        // the default consumer group, "$Default"
+    "0",                         // the partition id
+    .{ .sequence_number = .{ .value = tail.last_enqueued_sequence_number, .inclusive = false } },
+    .{},
+    null,
+);
+
+// A quiet partition returns an empty batch after the wait, which is a
+// normal return, not an error.
+var received = try receiver.receiveBatch(10, 10_000, null);
+defer received.deinit();
+for (received.events) |event| {
+    std.debug.print("seq {?d} body: {s}\n", .{ event.sequence_number, event.body });
+}
+```
+
+Run both against the local emulator, which needs no cloud account:
+
+```
+docker compose -f docker/emulator/docker-compose.yml up -d
+export EVENTHUB_CONNECTION_STRING='Endpoint=sb://localhost;EntityPath=eh1;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=emulator;UseDevelopmentEmulator=true'
+zig build run-sample-send
+zig build run-sample-receive
+```
+
+Full walkthroughs, credentials, and the test tiers live in
+[`docs/authentication.md`](docs/authentication.md) and
+[`docs/testing.md`](docs/testing.md).
+
+### Name mapping from the other SDKs
+
+The Zig names follow the .NET shape of design.md. This table maps the
+.NET and Rust SDK names to the Zig types:
+
+| .NET / Rust | Zig |
+|---|---|
+| `ConnectionString` (Rust) | `eventhubs.connection_string.parse` result |
+| `EventHubClient` / `Client` (Rust, per-role) | `eventhubs.Client` (the facade) |
+| `EventHubProducerClient` / `ProducerClient` | `eventhubs.ProducerClient` |
+| `EventDataBatch` | `eventhubs.EventDataBatch` |
+| `EventData` | `eventhubs.EventData` |
+| `EventHubConsumerClient` / `EventReceiver` | `eventhubs.PartitionReceiver` |
+| `EventPosition` / `StartLocation` | `eventhubs.EventPosition` |
+| `RetryOptions` | `eventhubs.retry.RetryOptions` |
+| `EventHubsException` / `EventHubsError` | `eventhubs.errors.EventHubsError` |
+| `AadAuthCredentials` / `DefaultAzureCredential` | `eventhubs.Credential`, `eventhubs.client_secret_credential.ClientSecretCredential`, `eventhubs.client_secret_credential.EnvironmentCredential` |
+| `SharedAccessKey` / `SharedAccessSignature` credentials | `eventhubs.sas.SasKeyCredential`, `eventhubs.sas.SasTokenCredential` |
 
 ### Send a message over AMQP 1.0
 
@@ -140,8 +241,7 @@ pub fn main() !void {
 ```
 
 Single-event messages go on the wire with format 0; multi-event batches are
-marked with `eventhubs.batch_message_format` (`0x80013700`). Producer and
-consumer clients arrive in milestone M3.
+marked with `eventhubs.batch_message_format` (`0x80013700`).
 
 ## Design notes
 
@@ -157,6 +257,7 @@ as a general-purpose library.
 ```
 zig build test          # unit tests for both modules (no network)
 zig build test-interop  # AMQP interoperability suite against Apache ActiveMQ Artemis
+zig build samples       # compile the sample programs
 zig build fmt           # formatting check
 zig build purity        # layer purity check
 ```

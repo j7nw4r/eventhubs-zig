@@ -1,18 +1,46 @@
 # Testing the eventhubs SDK
 
-This document describes the tiers that need a running broker or service.
-The unit tier (`zig build test`) needs neither and runs on every push.
+This document describes the four test tiers and what each needs. The unit
+tier needs no infrastructure and runs on every push.
 
-## The tiers that need infrastructure
+## The four tiers
 
 | Tier | Command | Infrastructure | Credentials |
 |---|---|---|---|
+| Unit | `zig build test` | none | none |
 | AMQP interop | `zig build test-interop` | Artemis container, `docker/interop/` | none |
-| Live | `zig build test-live` | a real namespace, or the emulator below | `EVENTHUB_CONNECTION_STRING` |
+| Emulator | `zig build test-live` with the emulator stack below | the emulator container, `docker/emulator/` | none |
+| Live | `zig build test-live` with a real namespace | a real Azure namespace | `EVENTHUB_CONNECTION_STRING` |
 
-The two tiers can run on one host at the same time. The Artemis stack
-publishes the AMQP port 5672 of the host, and so does the emulator stack,
-so stop one before starting the other, or publish one on another port.
+The emulator and live tiers run the same suite: the tests read the
+connection string from the environment and skip themselves when it is
+absent, so a machine without Docker still gets a green build.
+
+## The environment variables
+
+| Variable | Tier | Meaning |
+|---|---|---|
+| `EVENTHUB_CONNECTION_STRING` | live | the namespace connection string; a secret, never printed |
+| `EVENTHUB_NAME` | live | the optional hub name; must match the `EntityPath` of the connection string |
+| `EVENTHUB_EMULATOR` | emulator | set to `1` so capability-skip rules apply |
+| `AMQP_INTEROP_ADDR` | interop | the Artemis AMQP address, for example `localhost:5672` |
+| `AMQP_INTEROP_USER`, `AMQP_INTEROP_PASSWORD` | interop | the Artemis SASL PLAIN identity |
+| `AMQP_LIVE_HOST`, `AMQP_LIVE_PORT` | amqp live | the broker host and port of the `src/amqp` live tests |
+| `AMQP_LIVE_AUTHCID`, `AMQP_LIVE_PASSWORD` | amqp live | the SASL PLAIN identity of the `src/amqp` live tests |
+
+The two infrastructure tiers can run on one host at the same time. The
+Artemis stack publishes the AMQP port 5672 of the host, and so does the
+emulator stack, so stop one before starting the other, or publish one on
+another port.
+
+## The interop stack, locally
+
+```sh
+docker compose -f docker/interop/docker-compose.yml up -d
+AMQP_INTEROP_ADDR=localhost:5672 AMQP_INTEROP_USER=artemis \
+AMQP_INTEROP_PASSWORD=artemis zig build test-interop
+docker compose -f docker/interop/docker-compose.yml down
+```
 
 ## The emulator stack
 
@@ -50,6 +78,19 @@ Stop the stack and leave no container behind:
 ```sh
 docker compose -f docker/emulator/docker-compose.yml down
 ```
+
+## The live tier, against a real namespace
+
+```sh
+EVENTHUB_CONNECTION_STRING="$(op read 'op://Personal/Azure Test Event Hub Namespace Connection String/Connection String')" \
+EVENTHUB_NAME='<hub>' \
+zig build test-live
+```
+
+The connection string must never appear in code, commits, logs, or test
+output. Passing looks like zero failures and zero skips; a skip indicates
+a missing variable. CI runs the live tier on manual dispatch and nightly,
+with the connection string as a repository secret.
 
 ## The emulator contract for live tests
 

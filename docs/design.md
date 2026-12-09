@@ -446,3 +446,38 @@ Then, in the consumer `build.zig`, either `dependency("eventhubs", .{...}).modul
 Inside the repository (created by the steps themselves): `README.md`, `docs/amqp/README.md`, `docs/amqp/design.md`, `docs/authentication.md`, `docs/testing.md`, `docs/design.md`, `CHANGELOG.md`; each step that changes behavior updates these in the same change.
 
 Outside the repository, in the same session that starts the implementation: add `~/.claude/docs/infrastructure/eventhubs-zig.md` (repo URL, the two module names, live-test env variables, the 1Password reference `op://Personal/Azure Test Event Hub Namespace Connection String/Connection String`, the emulator and interop compose invocations) and a one-line pointer in `~/.claude/docs/infrastructure/index.md`. The existing memory note `eventhubs-live-test-credentials.md` already points at the 1Password connection string and stays valid.
+
+## Implementation status and as-built deviations
+
+This document is the original design contract. The implementation tracks it
+in [epic #40](https://github.com/j7nw4r/eventhubs-zig/issues/40), which
+resolves every Rust SDK vs design.md divergence with a decision (D1-D37)
+and lists the folds folded into each step. Where the epic and this document
+disagree, the epic and the merged code win.
+
+As-built deviations recorded in the merged PRs:
+
+- **Recovery is link-level only (step 20, PR #56).** The recovery layer
+  re-attaches the failed sender or receiver and resends or resumes the
+  drain; it does not yet reconnect the connection or the session, and
+  recovery and attach are serialized on one mutex instead of the Rust
+  generation lock (owner decision D29 simplification).
+- **Receive timeout semantics (D9, step 19, PR #53).** `receiveBatch`
+  returns an empty batch when `max_wait` passes with no event, following
+  .NET, instead of the Rust terminal-timeout shape. The delivery model is
+  at-most-once per in-flight window: deliveries are settled on receipt.
+- **At-least-once send (D19/D20, step 18, PR #52).** A retry can duplicate
+  a send, and a budget-exhausted deadline returns `ServiceTimeout` with the
+  "delivery may have occurred" caveat. A `modified` or `released` outcome
+  is an error, not Ok-with-warning.
+- **Vendor symbol spellings (D10/D11).** Zig sends the canonical
+  `com.microsoft:receiver-name` and the colon form
+  `com.microsoft:georeplication`, not the Rust SDK's misspellings.
+- **Client close semantics (D26, step 17, PR #51).** A sticky `closed`
+  flag is set before teardown and never cleared; dropping the client does
+  not close the connection.
+- **Last-enqueued tracking (D12, step 19).** The
+  `com.microsoft:enable-receiver-runtime-metric` capability is a
+  deliberate .NET-protocol feature with no Rust counterpart; the emulator
+  honors it, and the management `getPartitionProperties` read is the
+  fallback.
