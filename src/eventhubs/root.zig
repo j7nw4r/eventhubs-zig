@@ -67,10 +67,21 @@ pub const management = @import("management.zig");
 /// management client behind the two entry points of design.md step 17.
 pub const client = @import("client.zig");
 
+/// The producer client: one sender per destination path, the size-checked
+/// batch path, the retry-wrapped send, and the raw message escape hatch of
+/// design.md step 18.
+pub const producer = @import("producer.zig");
+
 /// The client facade type.
 pub const Client = client.Client;
 /// The options bag of the client facade.
 pub const ClientOptions = client.Options;
+/// The producer client type.
+pub const ProducerClient = producer.ProducerClient;
+/// A set of events that one producer send carries.
+pub const EventDataBatch = producer.EventDataBatch;
+/// The options bag of `createBatch` and `sendEvents`.
+pub const BatchOptions = producer.BatchOptions;
 /// The parsed connection string type.
 pub const ConnectionString = connection_string.ConnectionString;
 /// The credential interface type.
@@ -97,4 +108,5 @@ test {
     _ = models;
     _ = management;
     _ = client;
+    _ = producer;
 }
