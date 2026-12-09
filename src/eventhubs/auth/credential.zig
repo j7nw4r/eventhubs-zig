@@ -1,10 +1,10 @@
 //! The credential interface.
 //!
 //! A credential turns an audience into a bearer token. This module defines
-//! the interface as a vtable struct, so that a SAS credential and a future
-//! Entra ID credential share one seam. The CBS authorization layer of
-//! design.md step 13 consumes this interface and picks the wire token type
-//! from `Token.kind`.
+//! the interface as a vtable struct, so that the SAS credential and the
+//! Entra ID credential of `client_secret_credential.zig` share one seam.
+//! The CBS authorization layer of design.md step 13 consumes this interface
+//! and picks the wire token type from `Token.kind`.
 //!
 //! A `Token.value` is always owned by the caller: `getToken` allocates it
 //! from the allocator the caller passes, and the caller frees it with

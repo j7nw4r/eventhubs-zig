@@ -30,6 +30,10 @@ pub const credential = @import("auth/credential.zig");
 /// the pre-formed signature credential.
 pub const sas = @import("auth/sas.zig");
 
+/// The Entra ID credential: the client secret credential, the environment
+/// credential, and the OAuth2 token exchange pieces.
+pub const client_secret_credential = @import("auth/client_secret_credential.zig");
+
 /// The CBS authorization layer: the put-token request over the `$cbs` node,
 /// the transport seam, and the token refresh manager.
 pub const cbs = @import("auth/cbs.zig");
@@ -114,6 +118,7 @@ test {
     _ = connection_string;
     _ = credential;
     _ = sas;
+    _ = client_secret_credential;
     _ = cbs;
     _ = event_data;
     _ = partition_hash;
