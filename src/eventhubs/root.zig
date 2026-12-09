@@ -11,6 +11,20 @@ const std = @import("std");
 /// it, so that a caller can reach the message types through one dependency.
 pub const amqp = @import("amqp");
 
+/// The error model: the error set, the condition inventory, the mapping
+/// tables, and the recovery action taxonomy.
+pub const errors = @import("errors.zig");
+
+/// The retry policy: the retry options, the loop decision, and the backoff
+/// delay math.
+pub const retry = @import("retry.zig");
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = errors;
+    _ = retry;
 }
