@@ -19,6 +19,17 @@ pub const errors = @import("errors.zig");
 /// delay math.
 pub const retry = @import("retry.zig");
 
+/// The connection string parser: the key and value grammar, the endpoint
+/// and credential checks, and the hub name resolution rule.
+pub const connection_string = @import("connection_string.zig");
+
+/// The credential interface: the `Credential` vtable and the `Token` type.
+pub const credential = @import("auth/credential.zig");
+
+/// The SAS signer: the token builder, the shared access key credential, and
+/// the pre-formed signature credential.
+pub const sas = @import("auth/sas.zig");
+
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
 }
@@ -27,4 +38,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = errors;
     _ = retry;
+    _ = connection_string;
+    _ = credential;
+    _ = sas;
 }
