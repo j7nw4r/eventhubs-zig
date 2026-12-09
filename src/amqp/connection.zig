@@ -231,6 +231,9 @@ pub const Options = struct {
     /// The idle timeout that this peer asks the remote peer to respect, in
     /// milliseconds. Zero asks for no idle timeout.
     idle_time_out_ms: u32 = default_idle_time_out_ms,
+    /// The extension capabilities that this peer wants. The caller supplies
+    /// every entry, and the entries live until `open` returns.
+    desired_capabilities: ?[]const performatives.Symbol = null,
     /// The properties of the connection.
     ///
     /// This module names no property. The caller supplies every entry, and the
@@ -418,6 +421,7 @@ pub const Connection = struct {
             .max_frame_size = max_frame_size,
             .channel_max = options.channel_max,
             .idle_time_out = options.idle_time_out_ms,
+            .desired_capabilities = options.desired_capabilities,
             .properties = options.properties,
         } }, "", framing.min_max_frame_size);
         try self.writer.flush();
