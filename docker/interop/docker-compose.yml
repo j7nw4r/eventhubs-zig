@@ -1,0 +1,38 @@
+# The ActiveMQ Artemis broker of the AMQP interoperability tier.
+#
+# The image is apache/activemq-artemis, the Docker Hub repository that the
+# Artemis AMQP documentation names. The Artemis Docker documentation also
+# references apache/artemis after the project move, but it names only the
+# floating tags "latest" and "latest-alpine". This tier pins the exact tag
+# 2.44.0, the release that the documentation described when this file was
+# written, so a broker image change cannot move the test tier under it.
+#
+# Artemis serves AMQP 1.0 on a default 5672 acceptor with SASL PLAIN and
+# ANONYMOUS, per https://artemis.apache.org/components/artemis/documentation/latest/amqp.html
+#
+# The broker.xml override sets amqpIdleTimeout on the amqp acceptor. The
+# default value is 0, which negotiates no idle timeout, and the heartbeat test
+# of the tier would then prove nothing. With a non-zero value the broker asks
+# for an idle timeout in its open frame, the amqp module runs its heartbeat
+# task, and the broker drops a connection that sends no heartbeat.
+services:
+  artemis:
+    image: docker.io/apache/activemq-artemis:2.44.0
+    environment:
+      ARTEMIS_USER: artemis
+      ARTEMIS_PASSWORD: artemis
+    ports:
+      - "5672:5672"
+    volumes:
+      # The z option relabels the mount for SELinux, which denies the broker
+      # user the default label of a file under a home directory. On a host
+      # without SELinux the option does nothing.
+      - ./etc-override:/var/lib/artemis-instance/etc-override:ro,z
+    healthcheck:
+      # The image carries no curl and no nc, so the check opens the AMQP port
+      # with the bash builtin that the entrypoint already relies on.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/5672"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 15s

@@ -33,10 +33,30 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(amqp_tests).step);
     test_step.dependOn(&b.addRunArtifact(eventhubs_tests).step);
 
+    // zig build test-interop: the interoperability tier. The root imports the
+    // amqp module alone, and every test skips itself when the environment
+    // variables of test/interop/harness.zig are absent, so the step exits
+    // zero without a broker.
+    const interop_mod = b.createModule(.{
+        .root_source_file = b.path("test/interop/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "amqp", .module = amqp_mod }},
+    });
+    const interop_tests = b.addTest(.{
+        .name = "interop-test",
+        .root_module = interop_mod,
+    });
+    const interop_step = b.step(
+        "test-interop",
+        "Run the AMQP interoperability tests against a real broker",
+    );
+    interop_step.dependOn(&b.addRunArtifact(interop_tests).step);
+
     // zig build fmt: the format check that CI runs. Add each new top-level
     // source directory to this list, or its files escape the check.
     const fmt_check = b.addFmt(.{
-        .paths = &.{ "build.zig", "build.zig.zon", "src" },
+        .paths = &.{ "build.zig", "build.zig.zon", "src", "test" },
         .check = true,
     });
     const fmt_step = b.step("fmt", "Make sure the source is formatted");
@@ -44,9 +64,12 @@ pub fn build(b: *std.Build) void {
 
     // zig build purity: the layer purity rule. The amqp module must name no
     // vendor concept, because it ships as a general-purpose AMQP 1.0 client.
+    // The rule extends to the interoperability tier, which imports the amqp
+    // module alone and must name no vendor concept either.
     const purity = b.addSystemCommand(&.{"sh"});
     purity.addFileArg(b.path("scripts/check-amqp-purity.sh"));
     purity.addDirectoryArg(b.path("src/amqp"));
+    purity.addDirectoryArg(b.path("test/interop"));
     purity.has_side_effects = true;
 
     const purity_step = b.step("purity", "Make sure the amqp module stays vendor free");
