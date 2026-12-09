@@ -11,4 +11,5 @@ test {
     _ = @import("management_test.zig");
     _ = @import("producer_test.zig");
     _ = @import("consumer_test.zig");
+    _ = @import("entra_test.zig");
 }
