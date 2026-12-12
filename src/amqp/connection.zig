@@ -521,15 +521,31 @@ pub const Connection = struct {
         var wait: OpenWait = .{ .io = io, .connection = self };
         var task = try io.concurrent(waitRemoteOpen, .{&wait});
 
-        wait.done.waitTimeout(io, timeout) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Timeout => {
-                // The join gives the task the chance to unwind its read.
-                _ = task.cancel(io);
-                if (wait.frame) |*late| late.deinit();
-                return error.Timeout;
-            },
-        };
+        // `Event.waitTimeout` reports a spurious wakeup with the same error
+        // as a real timeout, so the loop reads the clock itself and retries
+        // until the deadline truly passes.
+        const deadline = timeout.toTimestamp(io);
+        while (!wait.done.isSet()) {
+            const slice: Io.Timeout = if (deadline) |d| .{ .deadline = d } else .none;
+            wait.done.waitTimeout(io, slice) catch |err| switch (err) {
+                // The join gives the task the chance to unwind its read, so
+                // the task cannot outlive the stack frame that holds it.
+                error.Canceled => {
+                    _ = task.cancel(io);
+                    if (wait.frame) |*late| late.deinit();
+                    return error.Canceled;
+                },
+                error.Timeout => {
+                    if (deadline) |d| {
+                        if (d.untilNow(io).raw.nanoseconds >= 0) {
+                            _ = task.cancel(io);
+                            if (wait.frame) |*late| late.deinit();
+                            return error.Timeout;
+                        }
+                    }
+                },
+            };
+        }
         _ = task.await(io);
         if (wait.err) |err| return err;
         return wait.frame.?;
@@ -1104,7 +1120,9 @@ pub const Connection = struct {
 
         while (true) {
             if (deadline) |d| {
-                if (Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, d)) {
+                // The deadline carries the clock of the grace period, so the
+                // wait reads the same clock it compares against.
+                if (Io.Clock.Timestamp.now(self.io, d.clock).compare(.gte, d)) {
                     return error.Overflow;
                 }
             }
@@ -1192,15 +1210,19 @@ pub const Connection = struct {
                 continue;
             }
 
-            self.sendCloseBestEffort(.{
-                .condition = .of(idle_condition),
-                .description = "the remote peer sent no frame within the idle timeout",
-            });
+            // Publish the terminal failure first: a close frame that a
+            // stalled write holds up must not keep the callers of the
+            // connection waiting. The close frame stays best effort, and the
+            // task that lingers on it ends with the group at `deinit`.
             self.fail(
                 error.IdleTimeout,
                 idle_condition,
                 "the remote peer sent no frame within the advertised idle timeout",
             );
+            self.sendCloseBestEffort(.{
+                .condition = .of(idle_condition),
+                .description = "the remote peer sent no frame within the idle timeout",
+            });
             return;
         }
     }
@@ -1743,8 +1765,15 @@ test "a peer that sends nothing ends the connection at the local idle timeout" {
     try testing.expectEqualStrings("amqp:connection:forced", failure.condition.?);
 
     // Section 2.4.5: the peer closes with a close frame that carries an error
-    // explaining the reason.
-    try testing.expect(std.mem.indexOf(u8, peer.sent(), "amqp:connection:forced") != null);
+    // explaining the reason. The failure publishes before the close frame,
+    // so the test gives the write a bounded window.
+    var found = false;
+    var waited_ms: u32 = 0;
+    while (!found and waited_ms < 2000) : (waited_ms += 5) {
+        found = std.mem.indexOf(u8, peer.sent(), "amqp:connection:forced") != null;
+        if (!found) try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(found);
 }
 
 test "the connection sends a heartbeat under a scripted remote idle timeout" {
