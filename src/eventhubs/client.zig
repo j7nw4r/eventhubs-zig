@@ -660,9 +660,12 @@ const FrameCounter = struct {
         const self: *FrameCounter = @alignCast(@fieldParentPtr("interface", w));
         const bytes = w.buffered();
         if (bytes.len != 0) {
-            const count = self.frames.fetchAdd(1, .monotonic) + 1;
+            // The octets reach the sink before the counter advances, so a
+            // reader that waits on the count never parses a sink that is
+            // missing the frame the count announces (issue #58).
             try self.inner.writeAll(bytes);
             _ = w.consumeAll();
+            const count = self.frames.fetchAdd(1, .monotonic) + 1;
             for (self.gates) |*gate| {
                 if (gate.after_frames == count) gate.event.set(self.io);
             }

@@ -1206,9 +1206,13 @@ const FrameCounter = struct {
         const self: *FrameCounter = @alignCast(@fieldParentPtr("interface", w));
         const bytes = w.buffered();
         if (bytes.len != 0) {
-            const count = self.frames.fetchAdd(1, .monotonic) + 1;
+            // The octets reach the sink before the counter advances: the
+            // readers that wait on the count parse the sink octets, so the
+            // count must never announce a frame whose octets are not
+            // visible in the sink yet (issue #58).
             try self.inner.writeAll(bytes);
             _ = w.consumeAll();
+            const count = self.frames.fetchAdd(1, .monotonic) + 1;
             for (self.gates) |*gate| {
                 if (gate.after_frames == count) gate.event.set(self.io);
             }
@@ -1709,6 +1713,17 @@ fn initReceiver(
         .options = options,
     };
     var future = try io.concurrent(InitRun.run, .{&run});
+
+    // The worker can wait for the attach answer when the bookkeeping below
+    // fails, and the fixture teardown frees the client the worker still
+    // holds. Open the gate and join the worker on every error path, so the
+    // teardown never races a running `init` (issue #58). The unpatched
+    // placeholder name makes the session refuse the answer, which wakes the
+    // worker with an error.
+    errdefer {
+        attach_gate.event.set(io);
+        _ = future.await(io);
+    }
 
     // The attach frame is the third frame the code under test writes: the
     // open frame, the begin frame, and then the attach frame.
@@ -2241,4 +2256,97 @@ test "close cancels a pending receive with the terminal ReceiverClosed error" {
 
     _ = future.await(io);
     try testing.expectEqual(@as(?anyerror, error.ReceiverClosed), run.result);
+}
+
+// -------------------------------------------------------------------------
+// The frame counter ordering: the regression guard of issue #58
+// -------------------------------------------------------------------------
+
+/// A sink that holds every write until the test releases it, and signals
+/// the test when a write has begun. It holds the sink inside a frame
+/// write, so a test can read the frame counter while the frame's octets
+/// are still in flight.
+const GatedSink = struct {
+    io: Io,
+    interface: std.Io.Writer = undefined,
+    /// Set when a write has begun and the sink holds it.
+    entered: Io.Event = .unset,
+    /// The test sets it to release the held write.
+    release: Io.Event = .unset,
+    /// The octets the sink received, in write order.
+    received: std.ArrayListUnmanaged(u8) = .empty,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    /// Points the writer at its own state. Call it after the value
+    /// reached its final address.
+    fn writer(self: *GatedSink) *std.Io.Writer {
+        self.interface = .{ .vtable = &vtable, .buffer = &.{} };
+        return &self.interface;
+    }
+
+    fn drain(
+        w: *std.Io.Writer,
+        data: []const []const u8,
+        splat: usize,
+    ) std.Io.Writer.Error!usize {
+        const self: *GatedSink = @alignCast(@fieldParentPtr("interface", w));
+        self.entered.set(self.io);
+        self.release.wait(self.io) catch return error.WriteFailed;
+        for (data[0 .. data.len - 1]) |bytes| {
+            self.received.appendSlice(std.testing.allocator, bytes) catch
+                return error.WriteFailed;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            self.received.appendSlice(std.testing.allocator, pattern) catch
+                return error.WriteFailed;
+        }
+        return std.Io.Writer.countSplat(data, splat);
+    }
+};
+
+// The frame counter is the signal `waitForFrames` waits on, and the wire
+// readers of the fixture parse the sink octets after that signal. The
+// counter must therefore advance only once the frame's octets are
+// visible in the sink: a reader that wakes on the count and parses too
+// early reads a partial wire and fails at random (issue #58). This test
+// holds the sink inside the frame write and reads the counter while the
+// octets are still in flight.
+test "the frame counter counts a frame only after its octets reached the sink" {
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var sink = GatedSink{ .io = io };
+    defer sink.received.deinit(testing.allocator);
+
+    var counter = FrameCounter.init(io, sink.writer(), &[_]Gate{});
+
+    const payload = "the octets of one frame";
+    const WriteTask = struct {
+        writer: *std.Io.Writer,
+        payload: []const u8,
+
+        fn run(self: *@This()) void {
+            self.writer.writeAll(self.payload) catch {};
+            self.writer.flush() catch {};
+        }
+    };
+    var task = WriteTask{ .writer = counter.ready(), .payload = payload };
+    var future = try io.concurrent(WriteTask.run, .{&task});
+    defer future.cancel(io);
+
+    // The sink holds the write: the frame's octets are in flight.
+    try sink.entered.wait(io);
+
+    // The counter must still read zero while the octets have not reached
+    // the sink.
+    try testing.expectEqual(@as(u32, 0), counter.frames.load(.monotonic));
+
+    // The write completes, and the counter now counts the frame.
+    sink.release.set(io);
+    _ = future.await(io);
+    try testing.expectEqual(@as(u32, 1), counter.frames.load(.monotonic));
+    try testing.expectEqualStrings(payload, sink.received.items);
 }
