@@ -1209,10 +1209,12 @@ const FrameCounter = struct {
             // The octets reach the sink before the counter advances: the
             // readers that wait on the count parse the sink octets, so the
             // count must never announce a frame whose octets are not
-            // visible in the sink yet (issue #58).
+            // visible in the sink yet (issue #58). The release order lets
+            // the acquire load of `waitForFrames` publish the completed
+            // write on weak memory models too.
             try self.inner.writeAll(bytes);
             _ = w.consumeAll();
-            const count = self.frames.fetchAdd(1, .monotonic) + 1;
+            const count = self.frames.fetchAdd(1, .release) + 1;
             for (self.gates) |*gate| {
                 if (gate.after_frames == count) gate.event.set(self.io);
             }
@@ -1460,7 +1462,7 @@ fn stopWatchdog(io: Io, future: *?Io.Future(void)) void {
 /// Waits until the code under test wrote `count` frames.
 fn waitForFrames(io: Io, counter: *const FrameCounter, count: u32) !void {
     var waited: usize = 0;
-    while (counter.frames.load(.monotonic) < count) : (waited += 1) {
+    while (counter.frames.load(.acquire) < count) : (waited += 1) {
         if (waited == 5000) return error.Timeout;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -2342,11 +2344,11 @@ test "the frame counter counts a frame only after its octets reached the sink" {
 
     // The counter must still read zero while the octets have not reached
     // the sink.
-    try testing.expectEqual(@as(u32, 0), counter.frames.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), counter.frames.load(.acquire));
 
     // The write completes, and the counter now counts the frame.
     sink.release.set(io);
     _ = future.await(io);
-    try testing.expectEqual(@as(u32, 1), counter.frames.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), counter.frames.load(.acquire));
     try testing.expectEqualStrings(payload, sink.received.items);
 }
