@@ -12,18 +12,29 @@
 //!
 //! # The tasks
 //!
-//! `open` starts two tasks in one `std.Io.Group`.
+//! `open` starts the demultiplexer task in one `std.Io.Group`, and it starts
+//! the other tasks under the conditions that the options and the open frame
+//! give.
 //!
 //! The demultiplexer task owns the read side of the stream. It is the only
 //! code that reads a frame after `open` returns. It answers the connection
 //! performatives itself, and it pushes every other frame to the queue that a
-//! session registered for the channel.
+//! session registered for the channel. The put to a queue is bounded: a queue
+//! that stays full past its grace period ends the connection with the
+//! overflow reason, so a session that stopped consuming cannot wedge the task.
+//! The task stamps the time of every frame that it reads for the idle
+//! watchdog.
 //!
 //! The heartbeat task sends one empty frame every half of the idle timeout of
 //! the remote peer. Section 2.4.5 gives the rule. `open` starts the task only
 //! when the remote peer asks for an idle timeout.
 //!
-//! `deinit` cancels both tasks through the group, and it waits for them.
+//! The idle watchdog task applies the idle timeout that this peer advertised
+//! to the read side. Section 2.4.5 makes a peer close a connection on which
+//! no frame arrives within the period that it asked for. `open` starts the
+//! task only when this peer asks for an idle timeout.
+//!
+//! `deinit` cancels the tasks through the group, and it waits for them.
 //!
 //! # The locks
 //!
@@ -160,11 +171,18 @@ pub const Error = error{
     /// on a channel that no session registered, or octets that do not decode.
     /// Read `failure` for the detail.
     ProtocolError,
+    /// A channel queue stayed full past its grace period. The session of the
+    /// channel stopped consuming its queue, or the remote peer sent frames
+    /// faster than the session could read them.
+    QueueOverflow,
+    /// No frame arrived from the remote peer within the idle timeout that
+    /// this peer advertised. Section 2.4.5. Read `failure` for the condition.
+    IdleTimeout,
 };
 
 /// The errors of `Connection.open`.
 pub const OpenError = Error || framing.ReadFrameError || framing.WriteFrameError ||
-    Allocator.Error || Io.ConcurrentError || Io.Cancelable;
+    Allocator.Error || Io.ConcurrentError || Io.Cancelable || Io.Timeout.Error;
 
 /// The errors of `Connection.send`.
 pub const SendError = Error || framing.WriteFrameError || Io.Cancelable;
@@ -184,8 +202,9 @@ pub const RegisterError = Error || Allocator.Error || Io.Cancelable || error{
 pub const Failure = struct {
     /// The reason.
     err: Error,
-    /// The condition symbol of the remote peer, or null when the reason is
-    /// local.
+    /// The condition symbol of the remote peer, or the symbol that names a
+    /// local teardown that closes with an error, or null when the reason
+    /// carries no symbol.
     condition: ?[]const u8,
     /// The description text of the remote peer, or the name of the local
     /// error, or null.
@@ -241,6 +260,16 @@ pub const Options = struct {
     properties: ?[]const MapEntry = null,
     /// The time that `close` waits for the close frame of the remote peer.
     close_timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    /// The time that `open` waits for the open frame of the remote peer. The
+    /// call returns `error.Timeout` when the frame does not arrive in time.
+    /// The value `.none` removes the bound.
+    open_timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    /// The time that the demultiplexer waits for room in a full channel queue
+    /// before it ends the connection with `error.QueueOverflow`. A
+    /// well-behaved burst drains its frames within the grace period, and a
+    /// session that sizes its queue to its window never reaches it. The value
+    /// `.none` removes the bound.
+    queue_grace: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
 };
 
 // -------------------------------------------------------------------------
@@ -334,6 +363,11 @@ pub const Connection = struct {
 
     /// The time that `close` waits for the close frame of the remote peer.
     close_timeout: Io.Timeout,
+    /// The grace period of the bounded put of the demultiplexer.
+    queue_grace: Io.Timeout,
+    /// The time of the last frame that the demultiplexer read, in awake-clock
+    /// nanoseconds. The idle watchdog measures the silence against it.
+    last_frame: std.atomic.Value(u64),
 
     /// The connection runs.
     const state_running: u8 = 0;
@@ -349,7 +383,12 @@ pub const Connection = struct {
     /// Opens the connection.
     ///
     /// The call sends the open frame of section 2.7.1, reads the open frame of
-    /// the remote peer, and starts the two tasks.
+    /// the remote peer with the bound of `options.open_timeout`, and starts
+    /// the tasks.
+    ///
+    /// The wait for the open frame of the remote peer ends with
+    /// `error.Timeout` when the frame does not arrive within that bound, so a
+    /// silent peer fails the call instead of blocking it for good.
     ///
     /// Section 2.4.1 fixes the maximum frame size at `min_max_frame_size`
     /// until the peers exchange their open frames, so a large properties map
@@ -411,6 +450,8 @@ pub const Connection = struct {
             .done = .unset,
             .group = .init,
             .close_timeout = options.close_timeout,
+            .queue_grace = options.queue_grace,
+            .last_frame = .init(@intCast(Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)),
         };
 
         // Section 2.4.1: the maximum frame size is MIN-MAX-FRAME-SIZE until
@@ -429,7 +470,7 @@ pub const Connection = struct {
         // The frame borrows `read_buf` for its payload, so it must die before
         // the demultiplexer starts and reuses the buffer.
         {
-            var frame = try self.readRemoteOpen();
+            var frame = try self.readRemoteOpenBounded(io, options.open_timeout);
             defer frame.deinit();
 
             const remote = frame.body.?.open;
@@ -460,13 +501,46 @@ pub const Connection = struct {
                 try self.group.concurrent(io, heartbeat, .{ self, @max(timeout_ms / 2, 1) });
             }
         }
+
+        // Section 2.4.5: the idle timeout that this peer advertised applies
+        // to the read side. A peer that asks for no idle timeout enforces
+        // none, and neither does a peer that asks for zero.
+        if (options.idle_time_out_ms > 0) {
+            try self.group.concurrent(io, idleWatch, .{ self, options.idle_time_out_ms });
+        }
         return self;
+    }
+
+    /// Reads the open frame of the remote peer with a bound.
+    ///
+    /// The wait runs in its own task, so the caller can bound it with
+    /// `Options.open_timeout`. On expiry the call cancels the task and joins
+    /// it, so the task unwinds its read before the call returns, and a frame
+    /// that a late read stored dies here.
+    fn readRemoteOpenBounded(self: *Connection, io: Io, timeout: Io.Timeout) OpenError!Frame {
+        var wait: OpenWait = .{ .io = io, .connection = self };
+        var task = try io.concurrent(waitRemoteOpen, .{&wait});
+
+        wait.done.waitTimeout(io, timeout) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => {
+                // The join gives the task the chance to unwind its read.
+                _ = task.cancel(io);
+                if (wait.frame) |*late| late.deinit();
+                return error.Timeout;
+            },
+        };
+        _ = task.await(io);
+        if (wait.err) |err| return err;
+        return wait.frame.?;
     }
 
     /// Reads frames until the open frame of the remote peer arrives.
     ///
     /// Section 2.4.5 lets a peer send an empty frame at any time, so the loop
     /// steps over one. Any other frame before the open breaks section 2.4.1.
+    ///
+    /// `readRemoteOpenBounded` runs this loop in its own task and bounds it.
     fn readRemoteOpen(self: *Connection) OpenError!Frame {
         while (true) {
             var frame = try framing.readFrame(
@@ -847,8 +921,10 @@ pub const Connection = struct {
     ///
     /// The task owns `read_buf`. It gives each frame its own copy of the
     /// payload before it pushes the frame, so the next read cannot overwrite a
-    /// frame that a session still holds.
+    /// frame that a session still holds. It stamps the time of every frame
+    /// that it reads, so the idle watchdog can measure the silence.
     fn demultiplex(self: *Connection) void {
+        stampLastFrame(self);
         while (true) {
             const frame = framing.readFrame(
                 self.gpa,
@@ -866,6 +942,9 @@ pub const Connection = struct {
                 }
                 return;
             };
+            // Every frame counts as activity, the empty frame of the heartbeat
+            // included: section 2.4.5 measures the silence between frames.
+            stampLastFrame(self);
             switch (self.route(frame)) {
                 .keep_reading => {},
                 .stop => return,
@@ -948,14 +1027,22 @@ pub const Connection = struct {
             return .stop;
         };
 
-        queue.putOne(self.io, owned) catch |err| {
-            owned.deinit();
-            switch (err) {
-                // The session unregistered its channel, or the connection
-                // already ended. Neither one is a protocol error.
-                error.Closed => return if (self.failure() == null) .keep_reading else .stop,
-                error.Canceled => return .stop,
-            }
+        self.putBounded(queue, owned) catch |err| switch (err) {
+            // The session unregistered its channel, or the connection
+            // already ended. Neither one is a protocol error.
+            error.Closed => return if (self.failure() == null) .keep_reading else .stop,
+            error.Canceled => return .stop,
+            // The queue stayed full past its grace period. The session of the
+            // channel stopped consuming, or the remote peer sent frames faster
+            // than it could read them.
+            error.Overflow => {
+                self.fail(
+                    error.QueueOverflow,
+                    null,
+                    "the channel queue overflowed: it stayed full past its grace period",
+                );
+                return .stop;
+            },
         };
         return .keep_reading;
     }
@@ -974,6 +1061,68 @@ pub const Connection = struct {
         };
         const condition = if (condition_error.condition) |symbol| symbol.text else null;
         self.fail(error.RemoteError, condition, condition_error.description);
+    }
+
+    // ---------------------------------------------------------------------
+    // The bounded put
+    // ---------------------------------------------------------------------
+
+    /// The reasons that the bounded put gives.
+    const PutError = error{
+        /// The channel queue closed before the frame landed.
+        Closed,
+        /// The task was canceled while it waited for room.
+        Canceled,
+        /// The queue stayed full past the grace period.
+        Overflow,
+    };
+
+    /// The interval between the retries of a full queue, in milliseconds.
+    const queue_retry_interval_ms: u32 = 10;
+
+    /// Puts one frame on a channel queue with a bound.
+    ///
+    /// The put tries a slot that does not block first, and it retries with
+    /// short sleeps while the grace period of `Options.queue_grace` lasts. A
+    /// session that reads its queue leaves room, and the frame lands. A
+    /// session that stopped consuming gets a deterministic teardown when the
+    /// grace period expires. The call owns `frame`: it queues the frame, or it
+    /// frees it on every error path.
+    fn putBounded(self: *Connection, queue: *FrameQueue, frame: Frame) PutError!void {
+        var owned = frame;
+        errdefer owned.deinit();
+
+        // The first try takes a slot without blocking. A session that keeps up
+        // leaves room, and the frame lands at once.
+        if (try self.putSlot(queue, &owned)) return;
+
+        // The queue is full. A well-behaved burst drains its frames within
+        // the grace period; the deadline bounds the wait, so a session that
+        // stopped consuming cannot block the demultiplexer for good. A grace
+        // of `.none` gives the put no deadline.
+        const deadline = self.queue_grace.toTimestamp(self.io);
+
+        while (true) {
+            if (deadline) |d| {
+                if (Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, d)) {
+                    return error.Overflow;
+                }
+            }
+            self.io.sleep(.fromMilliseconds(queue_retry_interval_ms), .awake) catch {
+                return error.Canceled;
+            };
+            if (try self.putSlot(queue, &owned)) return;
+        }
+    }
+
+    /// Tries one put that does not block. Returns true when the frame landed.
+    fn putSlot(
+        self: *Connection,
+        queue: *FrameQueue,
+        frame: *Frame,
+    ) (Io.QueueClosedError || Io.Cancelable)!bool {
+        const n = try queue.put(self.io, &.{frame.*}, 0);
+        return n == 1;
     }
 
     // ---------------------------------------------------------------------
@@ -1005,11 +1154,94 @@ pub const Connection = struct {
             };
         }
     }
+
+    // ---------------------------------------------------------------------
+    // The idle watchdog task
+    // ---------------------------------------------------------------------
+
+    /// The condition symbol that the idle watchdog puts on its close frame.
+    const idle_condition = "amqp:connection:forced";
+
+    /// Ends the connection when the remote peer sends no frame within the
+    /// idle timeout that this peer advertised.
+    ///
+    /// Section 2.4.5 makes a peer close a connection on which no frame
+    /// arrives within the period that it asked for, with a close frame that
+    /// carries an error explaining why. A peer that is still alive answers the
+    /// close frame, and a dead one costs only the best-effort write.
+    fn idleWatch(self: *Connection, timeout_ms: u32) void {
+        // The check runs at most half the period, so the connection ends
+        // within one and a half periods of silence.
+        const check_ms = @max(timeout_ms / 2, 1);
+        const period: Io.Clock.Duration = .{
+            .raw = .fromMilliseconds(timeout_ms),
+            .clock = .awake,
+        };
+
+        while (true) {
+            // A cancel request ends the sleep, and the task stops.
+            self.io.sleep(.fromMilliseconds(check_ms), .awake) catch return;
+            if (self.failure() != null) return;
+
+            const last_raw = self.last_frame.load(.acquire);
+            const last = Io.Clock.Timestamp{
+                .raw = .{ .nanoseconds = @intCast(last_raw) },
+                .clock = .awake,
+            };
+            if (!Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, last.addDuration(period))) {
+                continue;
+            }
+
+            self.sendCloseBestEffort(.{
+                .condition = .of(idle_condition),
+                .description = "the remote peer sent no frame within the idle timeout",
+            });
+            self.fail(
+                error.IdleTimeout,
+                idle_condition,
+                "the remote peer sent no frame within the advertised idle timeout",
+            );
+            return;
+        }
+    }
 };
 
 // -------------------------------------------------------------------------
 // The helpers
 // -------------------------------------------------------------------------
+
+/// The state of the task that waits for the open frame of the remote peer.
+///
+/// The task and the waiter share this value. The waiter reads it only after
+/// it joined the task, so no lock guards it.
+const OpenWait = struct {
+    io: Io,
+    connection: *Connection,
+    /// The frame that the task read, or null when the read failed.
+    frame: ?Frame = null,
+    /// The error that the read gave, or null on success.
+    err: ?OpenError = null,
+    /// The event that the task sets when it finishes.
+    done: Io.Event = .unset,
+};
+
+/// Waits for the open frame of the remote peer inside its own task, so the
+/// caller can bound the wait with a timeout.
+fn waitRemoteOpen(wait: *OpenWait) void {
+    const frame = wait.connection.readRemoteOpen() catch |err| {
+        wait.err = err;
+        wait.done.set(wait.io);
+        return;
+    };
+    wait.frame = frame;
+    wait.done.set(wait.io);
+}
+
+/// Stamps the time of the last frame that the demultiplexer read.
+fn stampLastFrame(self: *Connection) void {
+    const now = Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;
+    self.last_frame.store(@intCast(now), .release);
+}
 
 /// Moves the payload of a frame into the arena of the frame.
 ///
@@ -1463,6 +1695,58 @@ test "a send during the close handshake is refused before the peer answers" {
     task.await(io);
 }
 
+test "open fails when the remote peer sends no open frame in time" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The peer sends nothing, which is the same as sending its open frame
+    // arbitrarily late: the wait must end with the timeout of
+    // `Options.open_timeout`, and not block for good.
+    var peer: Peer = .init(gpa, io, "", .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    try testing.expectError(error.Timeout, Connection.open(gpa, io, stream, .{
+        .container_id = "the-client",
+        .open_timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } },
+    }));
+}
+
+test "a peer that sends nothing ends the connection at the local idle timeout" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The peer sends its open frame and then nothing. This peer advertises an
+    // idle timeout of 40 milliseconds, so section 2.4.5 ends the connection
+    // when no frame arrives within the period.
+    const script = try scriptOpen(gpa, .{ .container_id = "the-peer" });
+    defer gpa.free(script);
+
+    var peer: Peer = .init(gpa, io, script, .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{
+        .container_id = "the-client",
+        .idle_time_out_ms = 40,
+    });
+    defer connection.deinit();
+
+    try connection.done.wait(io);
+
+    const failure = connection.failure().?;
+    try testing.expectEqual(Error.IdleTimeout, failure.err);
+    try testing.expectEqualStrings("amqp:connection:forced", failure.condition.?);
+
+    // Section 2.4.5: the peer closes with a close frame that carries an error
+    // explaining the reason.
+    try testing.expect(std.mem.indexOf(u8, peer.sent(), "amqp:connection:forced") != null);
+}
+
 test "the connection sends a heartbeat under a scripted remote idle timeout" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1562,12 +1846,16 @@ test "the demultiplexer routes frames to two separate channels" {
     var sink: Writer.Allocating = .init(gpa);
     defer sink.deinit();
     try appendFrame(&sink, 0, .{ .open = .{ .container_id = "the-peer" } }, "");
+    const gate_at = sink.written().len;
     try appendFrame(&sink, 1, .{ .begin = .{ .remote_channel = 11 } }, "");
     try appendFrame(&sink, 2, .{ .begin = .{ .remote_channel = 22 } }, "");
 
     var peer: Peer = .init(gpa, io, sink.written(), .wait);
     defer peer.deinit();
     const stream = peer.ready();
+    // The gate holds the begin frames back until both sessions hold a
+    // channel, so the demultiplexer cannot route them into the air.
+    peer.reader.gate_at = gate_at;
 
     const connection = try Connection.open(gpa, io, stream, .{});
     defer connection.deinit();
@@ -1578,6 +1866,7 @@ test "the demultiplexer routes frames to two separate channels" {
     var queue_two: FrameQueue = .init(&buf_two);
     try connection.registerChannel(11, &queue_one);
     try connection.registerChannel(22, &queue_two);
+    peer.reader.gate.set(io);
 
     var first = try queue_one.getOne(io);
     defer first.deinit();
@@ -1605,12 +1894,16 @@ test "an answering begin binds the channel of the peer and leaves the local tabl
     var sink: Writer.Allocating = .init(gpa);
     defer sink.deinit();
     try appendFrame(&sink, 0, .{ .open = .{ .container_id = "the-peer" } }, "");
+    const gate_at = sink.written().len;
     try appendFrame(&sink, 5, .{ .begin = .{ .remote_channel = 0 } }, "");
     try appendFrame(&sink, 9, .{ .begin = .{ .remote_channel = 5 } }, "");
 
     var peer: Peer = .init(gpa, io, sink.written(), .wait);
     defer peer.deinit();
     const stream = peer.ready();
+    // The gate holds the begin frames back until both sessions hold a
+    // channel, so the demultiplexer cannot route them into the air.
+    peer.reader.gate_at = gate_at;
 
     const connection = try Connection.open(gpa, io, stream, .{});
     defer connection.deinit();
@@ -1621,6 +1914,7 @@ test "an answering begin binds the channel of the peer and leaves the local tabl
     var queue_two: FrameQueue = .init(&buf_two);
     try connection.registerChannel(0, &queue_one);
     try connection.registerChannel(5, &queue_two);
+    peer.reader.gate.set(io);
 
     // The queue of the second session takes the answer that names channel 5,
     // and not the answer that arrived on channel 5.
@@ -1732,6 +2026,7 @@ test "a queued frame keeps its payload when the next read reuses the buffer" {
     var sink: Writer.Allocating = .init(gpa);
     defer sink.deinit();
     try appendFrame(&sink, 0, .{ .open = .{ .container_id = "the-peer" } }, "");
+    const gate_at = sink.written().len;
     try appendFrame(&sink, 1, .{ .begin = .{ .remote_channel = 1 } }, "");
     try appendFrame(&sink, 2, .{ .begin = .{ .remote_channel = 2 } }, "");
     try appendFrame(&sink, 1, .{ .transfer = .{ .handle = 0 } }, "the-message");
@@ -1740,6 +2035,9 @@ test "a queued frame keeps its payload when the next read reuses the buffer" {
     var peer: Peer = .init(gpa, io, sink.written(), .wait);
     defer peer.deinit();
     const stream = peer.ready();
+    // The gate holds every frame back until both sessions hold a channel, so
+    // the demultiplexer cannot route them into the air.
+    peer.reader.gate_at = gate_at;
 
     const connection = try Connection.open(gpa, io, stream, .{});
     defer connection.deinit();
@@ -1750,6 +2048,7 @@ test "a queued frame keeps its payload when the next read reuses the buffer" {
     var queue_two: FrameQueue = .init(&buf_two);
     try connection.registerChannel(1, &queue_one);
     try connection.registerChannel(2, &queue_two);
+    peer.reader.gate.set(io);
 
     var begin_one = try queue_one.getOne(io);
     begin_one.deinit();
@@ -1777,8 +2076,8 @@ test "a socket failure wakes a blocked reader with the remote condition" {
     var sink: Writer.Allocating = .init(gpa);
     defer sink.deinit();
     try appendFrame(&sink, 0, .{ .open = .{ .container_id = "the-peer" } }, "");
-    try appendFrame(&sink, 1, .{ .begin = .{ .remote_channel = 1 } }, "");
     const gate_at = sink.written().len;
+    try appendFrame(&sink, 1, .{ .begin = .{ .remote_channel = 1 } }, "");
     try appendFrame(&sink, 0, .{ .close = .{ .error_condition = .{
         .condition = .of("amqp:internal-error"),
         .description = "the peer gave up",
@@ -1787,13 +2086,15 @@ test "a socket failure wakes a blocked reader with the remote condition" {
     var peer: Peer = .init(gpa, io, sink.written(), .end_of_stream);
     defer peer.deinit();
     const stream = peer.ready();
+    // The gate holds the begin frame and the close frame back until the
+    // session holds its channel.
     peer.reader.gate_at = gate_at;
 
     const connection = try Connection.open(gpa, io, stream, .{});
     defer connection.deinit();
 
-    // The queue holds nothing, so the demultiplexer hands the begin frame over
-    // only when the reader task waits for it.
+    // The queue holds nothing, so the demultiplexer hands the begin frame
+    // over only when the reader task waits for it.
     var empty: [0]Frame = .{};
     var queue: FrameQueue = .init(&empty);
     try connection.registerChannel(1, &queue);
@@ -1803,9 +2104,7 @@ test "a socket failure wakes a blocked reader with the remote condition" {
         error.ConcurrencyUnavailable => return error.SkipZigTest,
     };
 
-    // The reader task took the begin frame, and the demultiplexer now waits at
-    // the gate. Let the close frame of the peer through.
-    try peer.reader.at_gate.wait(io);
+    // The gate lets the begin frame and the close frame through, in order.
     peer.reader.gate.set(io);
     task.await(io);
 
@@ -2059,6 +2358,78 @@ test "close reports a timeout when the remote peer sends no close frame" {
     var reader: QueueReader = .{ .connection = connection, .queue = &queue, .io = io };
     reader.run();
     try testing.expectEqual(Error.ConnectionClosed, reader.woke_with.?);
+}
+
+test "a session that stops consuming ends the connection with the overflow reason" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The session of channel 11 registers a queue that holds two frames and
+    // then stops consuming. The peer answers both sessions, sends one transfer
+    // to each, and sends a second transfer on channel 11. The last transfer
+    // finds the queue of channel 11 full, and the grace period of the bounded
+    // put expires.
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try appendFrame(&sink, 0, .{ .open = .{ .container_id = "the-peer" } }, "");
+    const gate_at = sink.written().len;
+    try appendFrame(&sink, 1, .{ .begin = .{ .remote_channel = 11 } }, "");
+    try appendFrame(&sink, 2, .{ .begin = .{ .remote_channel = 22 } }, "");
+    try appendFrame(&sink, 1, .{ .transfer = .{ .handle = 0 } }, "one");
+    try appendFrame(&sink, 2, .{ .transfer = .{ .handle = 1 } }, "two");
+    try appendFrame(&sink, 1, .{ .transfer = .{ .handle = 0 } }, "three");
+
+    var peer: Peer = .init(gpa, io, sink.written(), .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+    // The gate holds every frame back until both sessions hold a channel.
+    peer.reader.gate_at = gate_at;
+
+    const connection = try Connection.open(gpa, io, stream, .{
+        .container_id = "the-client",
+        // The grace is short on purpose: the test must reach the overflow
+        // inside the watchdog.
+        .queue_grace = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } },
+    });
+    defer connection.deinit();
+
+    // The queue of the first session holds the begin frame and the first
+    // transfer, and nobody reads it. The queue of the second session is
+    // healthy.
+    var buf_one: [2]Frame = undefined;
+    var buf_two: [2]Frame = undefined;
+    var queue_one: FrameQueue = .init(&buf_one);
+    var queue_two: FrameQueue = .init(&buf_two);
+    try connection.registerChannel(11, &queue_one);
+    try connection.registerChannel(22, &queue_two);
+
+    // The reader of the healthy channel shows that the stalled channel does
+    // not wedge it: the frames of channel 22 land, and the reader wakes with
+    // the reason when the connection ends instead of blocking for good.
+    var reader: QueueReader = .{ .connection = connection, .queue = &queue_two, .io = io };
+    var task = io.concurrent(QueueReader.run, .{&reader}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.SkipZigTest,
+    };
+
+    peer.reader.gate.set(io);
+    task.await(io);
+
+    // The healthy channel took its begin frame and its transfer, and it woke
+    // with the end of the connection.
+    try testing.expectEqual(@as(u32, 2), reader.received);
+    try testing.expectEqual(Error.QueueOverflow, reader.woke_with.?);
+
+    const failure = connection.failure().?;
+    try testing.expectEqual(Error.QueueOverflow, failure.err);
+    try testing.expect(std.mem.indexOf(u8, failure.description.?, "overflow") != null);
+
+    // The stalled queue still holds the frames that landed before the
+    // overflow, and the test owns them.
+    while (queue_one.getOne(io)) |stalled| {
+        stalled.deinit();
+    } else |_| {}
 }
 
 test "unregisterChannel closes the queue and stops the routing" {
