@@ -1421,6 +1421,77 @@ fn remoteDisposition(first: u32, state: ?performatives.DeliveryState) framing.Bo
 /// under test writes.
 const transfer_type_code: u8 = 0x14;
 
+/// The low octet of the descriptor of the flow performative, section 2.7.4.
+const flow_type_code: u8 = 0x13;
+
+/// Writes one flow frame through the connection, where the held writer holds
+/// it. The task holds the write lock of the connection for the whole wait, so
+/// the drain answer of the router task waits for it at a cancelation point.
+const BlockerTask = struct {
+    connection: *Connection,
+    channel: u16,
+    io: Io,
+    /// The error of the call, or null when the call returned.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *BlockerTask) void {
+        self.connection.send(self.channel, .{ .flow = .{
+            .next_incoming_id = 0,
+            .incoming_window = 100,
+            .next_outgoing_id = 0,
+            .outgoing_window = 200,
+        } }, "") catch |err| {
+            self.err = err;
+        };
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Cancels the group of the link. The call blocks until the router task
+/// ends, so the test runs it in its own task and watches it with a bound.
+const CancelTask = struct {
+    group: *Io.Group,
+    io: Io,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *CancelTask) void {
+        self.group.cancel(self.io);
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Waits until `snd.credit()` reads `want`, with a named bound. The wait
+/// proves a presence, so a slow scheduler only delays it, and a value that
+/// never arrives ends the bound and the caller's assertion.
+fn waitCredit(io: Io, snd: *Sender, want: u32, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (snd.credit() != want) {
+        if (deadline.passed(io)) return false;
+        io.sleep(.fromMilliseconds(1), .awake) catch return false;
+    }
+    return true;
+}
+
+/// Waits until `snd.deliveryCount()` reads `want`, with a named bound, for
+/// the reason at `waitCredit`.
+fn waitDeliveryCount(io: Io, snd: *Sender, want: u32, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (snd.deliveryCount() != want) {
+        if (deadline.passed(io)) return false;
+        io.sleep(.fromMilliseconds(1), .awake) catch return false;
+    }
+    return true;
+}
+
 /// A writer that holds the frames of one performative type until the test
 /// releases them, and signals the test when the first held frame arrives.
 ///
@@ -2658,6 +2729,120 @@ test "a disposition that arrives before its entry is parked for the entry" {
     try testing.expectEqual(@as(usize, 0), snd.parked_len);
     try testing.expect(pending.result != null);
     try testing.expect(pending.result.?.outcome == .accepted);
+}
+
+test "the router task ends when a cancel stops its drain answer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    // A grant that gives the link credit, so the test can watch the router
+    // task take it, and so the drain below has credit to answer with.
+    const grant_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteFlow(7, 2, 0), "");
+    // The drain. Section 2.6.7: the sender advances its delivery count until
+    // link-credit is zero, and it answers the receiver with the new state.
+    const drain_at = sink.written().len;
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 100,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 3,
+        .drain = true,
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = grant_at, .after_frames = Gate.manual },
+        .{ .at = drain_at, .after_frames = Gate.manual },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const counter_stream = peer.ready();
+
+    // The writer holds the flow frames, so the blocker below holds the write
+    // lock of the connection, and the drain answer of the router task waits
+    // for that lock at a cancelation point.
+    var hold_buf: [4096]u8 = undefined;
+    var held: HeldWriter = .init(io, counter_stream.writer, flow_type_code, 0, &hold_buf);
+    const stream = connection_mod.Stream{
+        .reader = counter_stream.reader,
+        .writer = &held.interface,
+    };
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The blocker holds the write lock of the connection for the whole test.
+    var blocker: BlockerTask = .{
+        .connection = connection,
+        .channel = session.channel,
+        .io = io,
+    };
+    var blocker_future = try io.concurrent(BlockerTask.run, .{&blocker});
+
+    // The writer holds the frame of the blocker.
+    held.blocked.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+
+    // The grant arrives, and the router task takes it.
+    gates[2].event.set(io);
+    const granted = waitCredit(io, snd, 2, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // The drain arrives. The router task answers it, and the answer waits for
+    // the write lock of the connection at a cancelation point.
+    gates[3].event.set(io);
+    const drained = waitDeliveryCount(io, snd, 3, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // The cancel fires while the router task waits for the write lock. The
+    // signal ends the wait inside `sendFlow`, and the router task must re-arm
+    // it, or it parks in the queue read and the cancel call never returns.
+    var cancel_task: CancelTask = .{ .group = &snd.link.group, .io = io };
+    var cancel_future: ?Io.Future(void) = null;
+    var router_ended = false;
+    if (granted and drained) {
+        cancel_future = try io.concurrent(CancelTask.run, .{&cancel_task});
+        router_ended = waitFlagged(io, &cancel_task.done, &cancel_task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    }
+
+    // End every task cleanly in every outcome. A router task that swallowed
+    // the cancel parks in the queue read, and closing the queue ends it, so
+    // the cancel call can return.
+    held.release.set(io);
+    blocker_future.await(io);
+    if (cancel_future) |*future| {
+        if (!router_ended) snd.link.queue.close(io);
+        future.await(io);
+    }
+
+    try testing.expect(held.blocked.isSet());
+    try testing.expectEqual(@as(?anyerror, null), blocker.err);
+    try testing.expect(granted);
+    try testing.expect(drained);
+    try testing.expect(router_ended);
 }
 
 test "a received state leaves the delivery in flight" {
