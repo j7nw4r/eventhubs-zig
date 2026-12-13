@@ -39,9 +39,13 @@
 //!    forbids interleaved messages on one link, so one delivery holds this
 //!    lock across every transfer frame that it writes.
 //! 2. `deliveries_mutex` guards the table of deliveries that wait for a
-//!    disposition. A `send` holds it across the write of the first transfer
-//!    frame, because that write assigns the delivery id, and the disposition
-//!    of the remote peer must not arrive before the table holds the entry.
+//!    disposition. A `send` does not hold it across the write of the first
+//!    transfer frame, because that write assigns the delivery id and a slow
+//!    remote peer would stall the router task of the link for the whole
+//!    write. The write marks its window with `first_write`, and the router
+//!    task parks a disposition that arrives in the window and names no entry
+//!    of the table, so the entry that the write records takes the outcome
+//!    that the disposition reported.
 //! 3. `credit_mutex` guards the flow control state of section 2.6.7, and
 //!    `credit_ready` waits on it.
 //!
@@ -81,6 +85,16 @@ pub const default_send_timeout: Io.Timeout =
 /// The largest delivery tag, in octets. Section 2.8.7: "A delivery-tag can be
 /// up to 32 octets of binary data."
 pub const max_delivery_tag_len: usize = 32;
+
+/// The number of dispositions that the router task parks for the entry that a
+/// first-frame write is about to record. `send_mutex` serializes the
+/// deliveries of one link, so one write is in flight at a time, and the queue
+/// holds the dispositions that arrive in the window of that write. A disposition
+/// that belongs to another link of the session can also arrive in the window,
+/// because section 2.7.6 gives the frame no handle, so the queue holds more
+/// than one frame. The oldest frame leaves the queue when a new one arrives
+/// and the queue is full.
+const parked_slots: usize = 4;
 
 // -------------------------------------------------------------------------
 // The errors
@@ -240,6 +254,19 @@ pub const Sender = struct {
     deliveries_mutex: Io.Mutex,
     /// The deliveries that wait for a disposition, by delivery id.
     pending: std.AutoHashMapUnmanaged(u32, *Pending),
+    /// True while the first transfer frame of a delivery is on its way to the
+    /// socket, from the moment `sendFirst` marks it until the table holds the
+    /// entry. The router task reads it under `deliveries_mutex`, and a
+    /// disposition that arrives in the window and names no entry of the table
+    /// is parked for the entry that the write is about to record.
+    first_write: bool,
+    /// The dispositions that arrived while `first_write` was true and that
+    /// named no entry of the table. Each parked disposition owns its frame,
+    /// and `sendFirst` applies the ones that name the entry it records. The
+    /// caller of `parkFrame` holds `deliveries_mutex`.
+    parked: [parked_slots]?Frame,
+    /// The number of frames in `parked`.
+    parked_len: usize,
 
     /// The event that the router task sets when a `flow` frame arrives, or
     /// when the link ends. Section 2.5.6 makes the window of the remote peer
@@ -321,6 +348,9 @@ pub const Sender = struct {
             .send_mutex = .init,
             .deliveries_mutex = .init,
             .pending = .empty,
+            .first_write = false,
+            .parked = .{null} ** parked_slots,
+            .parked_len = 0,
             .window_ready = .unset,
             .credit_mutex = .init,
             .credit_ready = .init,
@@ -430,6 +460,10 @@ pub const Sender = struct {
         const gpa = self.gpa;
         self.link.deinit();
         self.pending.deinit(gpa);
+        // The router task is gone, so no task parks another frame.
+        for (self.parked) |slot| {
+            if (slot) |frame| frame.deinit();
+        }
         self.storage.deinit(gpa);
         gpa.destroy(self);
     }
@@ -721,23 +755,107 @@ pub const Sender = struct {
 
     /// Writes the first transfer frame of a delivery and records the delivery.
     ///
-    /// The table must hold the entry before the frame reaches the wire, or the
-    /// disposition of the remote peer arrives with no task to take it. The
-    /// router task takes the same lock, so it cannot run between the write and
-    /// the insert.
+    /// The table must hold the entry before the disposition of the remote peer
+    /// can reach the task that waits for it, or the disposition arrives with no
+    /// entry to take it. The write does not hold `deliveries_mutex`, because a
+    /// slow remote peer would stall the router task of the link for the whole
+    /// write. The call therefore marks the window with `first_write` before it
+    /// writes, and the router task parks a disposition that arrives in the
+    /// window and names no entry of the table. The call gives the parked
+    /// dispositions that name the entry to the delivery when it records it, so
+    /// no disposition is lost between the write and the insert.
     fn sendFirst(
         self: *Sender,
         head: performatives.Transfer,
         chunk: []const u8,
         pending: *Pending,
     ) SendError!u32 {
-        try self.deliveries_mutex.lock(self.io);
+        // The mark and the capacity travel together, because the mark must be
+        // set before the write and the insert must not grow the table. The
+        // only writer of the table between the two sections is this delivery:
+        // `send_mutex` serializes the deliveries of the link, and the other
+        // tasks only remove entries.
+        {
+            self.deliveries_mutex.lockUncancelable(self.io);
+            defer self.deliveries_mutex.unlock(self.io);
+            try self.pending.ensureUnusedCapacity(self.gpa, 1);
+            self.first_write = true;
+        }
+
+        // The write runs with `deliveries_mutex` free, so the router task reads
+        // the queue of the link while a slow peer holds the socket.
+        const id = self.link.session.sendFirstTransfer(head, chunk) catch |err| {
+            // The frame left no trace on the wire, so no disposition can name
+            // it, and the window ends here.
+            self.clearFirstWrite();
+            return err;
+        };
+
+        self.deliveries_mutex.lockUncancelable(self.io);
         defer self.deliveries_mutex.unlock(self.io);
 
-        try self.pending.ensureUnusedCapacity(self.gpa, 1);
-        const id = try self.link.session.sendFirstTransfer(head, chunk);
         self.pending.putAssumeCapacity(id, pending);
+        self.applyParked(id, pending);
+        self.first_write = false;
         return id;
+    }
+
+    /// Ends the window that `sendFirst` marks before it writes.
+    fn clearFirstWrite(self: *Sender) void {
+        self.deliveries_mutex.lockUncancelable(self.io);
+        defer self.deliveries_mutex.unlock(self.io);
+        self.first_write = false;
+    }
+
+    /// Takes the memory of a disposition frame that arrived while a
+    /// first-frame write was in progress and that named no entry of the table.
+    /// The queue holds at most `parked_slots` frames, and the oldest frame
+    /// leaves it when a new one arrives and the queue is full. The caller
+    /// holds `deliveries_mutex`.
+    fn parkFrame(self: *Sender, frame: Frame) void {
+        if (self.parked_len == parked_slots) {
+            // The frame that leaves the queue is the oldest one. It named no
+            // entry of the table when it arrived, and a delivery that a later
+            // frame names takes an id above the ids the queue has seen, so the
+            // frame that leaves names no delivery that arrives later.
+            self.parked[0].?.deinit();
+            var i: usize = 0;
+            while (i + 1 < self.parked_len) : (i += 1) {
+                self.parked[i] = self.parked[i + 1];
+            }
+            self.parked_len -= 1;
+        }
+        self.parked[self.parked_len] = frame;
+        self.parked_len += 1;
+    }
+
+    /// Gives the outcome of every parked disposition that names
+    /// `delivery_id` to `pending`, and frees the frame of each one it applied.
+    /// A parked disposition that names another id stays in the queue, because
+    /// a later delivery can name it. The caller holds `deliveries_mutex`.
+    fn applyParked(self: *Sender, delivery_id: u32, pending: *Pending) void {
+        var i: usize = 0;
+        while (i < self.parked_len) {
+            const frame = self.parked[i].?;
+            const performative = frame.body.?.disposition;
+            // The frame passed the validity checks of `receiveDisposition`
+            // when it arrived, so `first` is present.
+            const first = performative.first.?;
+            const width = (performative.last orelse first) -% first;
+            if (delivery_id -% first > width) {
+                i += 1;
+                continue;
+            }
+            self.complete(delivery_id, pending, performative);
+            frame.deinit();
+            // Take the applied frame out of the queue and close the gap.
+            var j = i;
+            while (j + 1 < self.parked_len) : (j += 1) {
+                self.parked[j] = self.parked[j + 1];
+            }
+            self.parked[self.parked_len - 1] = null;
+            self.parked_len -= 1;
+        }
     }
 
     /// The number of payload octets that each frame of one delivery takes.
@@ -911,9 +1029,11 @@ pub const Sender = struct {
     /// Reads one frame that the shared link plumbing does not read.
     fn onFrame(context: *anyopaque, frame: Frame) void {
         const self: *Sender = @ptrCast(@alignCast(context));
-        defer frame.deinit();
 
-        const body = frame.body orelse return;
+        const body = frame.body orelse {
+            frame.deinit();
+            return;
+        };
         switch (body) {
             // A drain answer is best effort. The session reports its own
             // failure to every caller of `send`, so a lost answer here needs
@@ -936,9 +1056,13 @@ pub const Sender = struct {
                         else => {},
                     };
                 }
+                frame.deinit();
             },
-            .disposition => |performative| self.receiveDisposition(performative),
-            else => {},
+            // The call takes the memory of the frame in every path: it frees
+            // it, or it parks it for the entry that a first-frame write
+            // records.
+            .disposition => self.receiveDisposition(frame),
+            else => frame.deinit(),
         }
     }
 
@@ -1030,20 +1154,31 @@ pub const Sender = struct {
     }
 
     /// Gives the outcome of a disposition frame to every delivery that it
-    /// names.
+    /// names. A disposition that arrives while a first-frame write is in
+    /// progress and that names no entry of the table is parked for the entry
+    /// that the write records, so the outcome is not lost between the write
+    /// and the insert. The call takes the memory of the frame in every path.
     ///
     /// Section 2.7.6 makes the frame cover the delivery ids from `first` to
     /// `last`, and it gives the frame no handle, so the session hands one copy
     /// to each attached link and each link picks the ids that it owns.
-    fn receiveDisposition(self: *Sender, performative: performatives.Disposition) void {
+    fn receiveDisposition(self: *Sender, frame: Frame) void {
+        // The caller reads this frame as a disposition, so the body holds one.
+        const performative: performatives.Disposition = frame.body.?.disposition;
+
         // Section 2.7.6: the role names the endpoint that the frame reports
         // on. A sender reads the frames of the receiver. The field is
         // mandatory, so a frame without it is malformed, and a malformed
         // frame reports nothing. It must not read as a report of the
         // receiver.
-        const role = performative.role orelse return;
-        if (role != .receiver) return;
-        const first = performative.first orelse return;
+        if (performative.role != .receiver) {
+            frame.deinit();
+            return;
+        }
+        const first = performative.first orelse {
+            frame.deinit();
+            return;
+        };
         // Section 2.7.6: `last` "is taken to be the same as first" when it is
         // absent.
         const last = performative.last orelse first;
@@ -1055,15 +1190,22 @@ pub const Sender = struct {
         // match nearly every pending delivery. A malformed range matches
         // nothing.
         const width = last -% first;
-        if (width >= serial_negative) return;
+        if (width >= serial_negative) {
+            frame.deinit();
+            return;
+        }
 
         if (performative.state) |value| {
             // Section 3.4.1 of Part 3: `received` is a state and not an
             // outcome, so the delivery is still in flight.
-            if (value == .received) return;
+            if (value == .received) {
+                frame.deinit();
+                return;
+            }
         } else if (!(performative.settled orelse false)) {
             // The frame carries no outcome and no settlement, so it changes
             // nothing that a `send` waits for.
+            frame.deinit();
             return;
         }
 
@@ -1079,6 +1221,19 @@ pub const Sender = struct {
             if (id -% first > width) continue;
             self.complete(id, entry.value_ptr.*, performative);
         }
+
+        // The session stamps the delivery id inside the write, so a
+        // disposition can reach the router after the frame that asks for it
+        // left the socket and before the table holds the entry. The write
+        // marks the window with `first_write`, and the frame waits in the
+        // queue until the entry takes it. A frame that no window marked
+        // reports a delivery the table does not hold, and it reports nothing
+        // here.
+        if (self.first_write) {
+            self.parkFrame(frame);
+            return;
+        }
+        frame.deinit();
     }
 
     /// Fills the result of one delivery and wakes the task that waits for it.
@@ -1184,6 +1339,9 @@ const SendTask = struct {
     err: ?anyerror = null,
     /// True after the call returned.
     done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned, so that a test can
+    /// wait for the call with a named bound.
+    done_event: Io.Event = .unset,
 
     fn run(self: *SendTask) void {
         if (self.sender.send(self.payload, self.options)) |result| {
@@ -1192,12 +1350,33 @@ const SendTask = struct {
             self.err = err;
         }
         self.done.store(true, .release);
+        self.done_event.set(self.sender.io);
     }
 
     fn deinit(self: *SendTask) void {
         if (self.result) |result| result.deinit();
     }
 };
+
+/// Waits for `done` with a named bound, and returns whether the flag was set
+/// within the bound. A wait that ends without the flag lets the caller report
+/// the failure through its own assertion, in place of the watchdog stopping
+/// the process for one test. The event ends the wait of each round, and the
+/// clock ends the whole wait, because a spurious wakeup and the bound passing
+/// look alike.
+fn waitFlagged(
+    io: Io,
+    done: *const std.atomic.Value(bool),
+    event: *Io.Event,
+    bound: Io.Timeout,
+) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (!done.load(.acquire)) {
+        if (deadline.passed(io)) return false;
+        event.waitTimeout(io, deadline.timeout()) catch {};
+    }
+    return true;
+}
 
 /// The attach frame that the remote peer answers with.
 fn remoteAttach(name: []const u8, handle: u32, max_message_size: ?u64) framing.Body {
@@ -1235,6 +1414,94 @@ fn remoteDisposition(first: u32, state: ?performatives.DeliveryState) framing.Bo
         .state = state,
     } };
 }
+
+/// The low octet of the descriptor of the transfer performative, section
+/// 2.7.5. The codec writes the descriptor of a performative as a small ulong,
+/// so the octet names the type at a fixed offset of every frame the code
+/// under test writes.
+const transfer_type_code: u8 = 0x14;
+
+/// A writer that holds the frames of one performative type until the test
+/// releases them, and signals the test when the first held frame arrives.
+///
+/// The writer stands between the stream and the frame counter of the `Peer`,
+/// so every frame that passes it is counted and opens the gates of the
+/// script. A held frame blocks the write path that carries it, which is what
+/// a slow remote peer does to a socket, and it lets a test watch the code
+/// under test while the write of one frame waits.
+const HeldWriter = struct {
+    interface: Writer,
+    io: Io,
+    inner: *Writer,
+    /// The type code of the frames that the writer holds.
+    held_type: u8,
+    /// The number of held-type frames that pass before the holding starts.
+    pass_first: u32,
+    /// The number of held-type frames that passed through.
+    passed: std.atomic.Value(u32),
+    /// The event that the writer sets when the first held frame arrives,
+    /// before the wait. The test waits for it.
+    blocked: Io.Event = .unset,
+    /// True once the blocked event is set, so the event is set one time.
+    blocked_once: std.atomic.Value(bool) = .init(false),
+    /// The event that the test sets to release the held frames.
+    release: Io.Event = .unset,
+
+    const vtable: Writer.VTable = .{ .drain = drain, .flush = flush };
+
+    /// Builds the writer over `inner`. The buffer and `inner` must outlive
+    /// the writer.
+    pub fn init(io: Io, inner: *Writer, held_type: u8, pass_first: u32, buf: []u8) HeldWriter {
+        return .{
+            .interface = .{ .vtable = &vtable, .buffer = buf },
+            .io = io,
+            .inner = inner,
+            .held_type = held_type,
+            .pass_first = pass_first,
+            .passed = .init(0),
+        };
+    }
+
+    /// Returns true when `bytes` is a frame of the held type that the writer
+    /// must hold. The header is eight octets, and the codec writes the type
+    /// code of the descriptor at octet ten.
+    fn isHeld(self: *HeldWriter, bytes: []const u8) bool {
+        if (bytes.len <= 10) return false;
+        if (bytes[10] != self.held_type) return false;
+        return self.passed.load(.monotonic) >= self.pass_first;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HeldWriter = @alignCast(@fieldParentPtr("interface", w));
+        // The write path of the connection buffers one frame and then flushes
+        // it, so the holding lives in `flush`. The drain path forwards.
+        try self.inner.writeAll(w.buffered());
+        _ = w.consumeAll();
+        return self.inner.writeSplat(data, splat);
+    }
+
+    fn flush(w: *Writer) Writer.Error!void {
+        const self: *HeldWriter = @alignCast(@fieldParentPtr("interface", w));
+        const bytes = w.buffered();
+        if (bytes.len != 0) {
+            if (self.isHeld(bytes)) {
+                // Signal the test one time, then wait for the release. A
+                // cancel ends the wait as a write failure, because the test
+                // that tears the writer down owns the cancel.
+                if (!self.blocked_once.swap(true, .acq_rel)) {
+                    self.blocked.set(self.io);
+                }
+                self.release.wait(self.io) catch return error.WriteFailed;
+            }
+            if (bytes[10] == self.held_type and bytes.len > 10) {
+                _ = self.passed.fetchAdd(1, .monotonic);
+            }
+            try self.inner.writeAll(bytes);
+            _ = w.consumeAll();
+        }
+        try self.inner.flush();
+    }
+};
 
 // -------------------------------------------------------------------------
 // The tests of the attach handshake
@@ -2226,6 +2493,171 @@ test "two deliveries on one link take two delivery ids" {
         sent.items[0].frame.body.?.transfer.delivery_tag.?.bytes,
         sent.items[1].frame.body.?.transfer.delivery_tag.?.bytes,
     ));
+}
+
+test "the router task reads the queue while a first-frame write waits for a slow peer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 2, 0), "");
+    // The disposition of the first delivery. The test opens its gate while
+    // the write of the second delivery waits for the slow peer.
+    const first_disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(0, .{ .accepted = .{} }), "");
+    // The disposition of the second delivery. It follows the second
+    // transfer frame, so the gate counts the frame that the writer holds.
+    const second_disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(1, .{ .accepted = .{} }), "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = first_disposition_at, .after_frames = Gate.manual },
+        .{ .at = second_disposition_at, .after_frames = 5 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const counter_stream = peer.ready();
+
+    // The writer holds the second transfer frame of the link, so the write
+    // of the second delivery waits for the slow peer.
+    var hold_buf: [4096]u8 = undefined;
+    var held: HeldWriter = .init(
+        io,
+        counter_stream.writer,
+        transfer_type_code,
+        1,
+        &hold_buf,
+    );
+    const stream = connection_mod.Stream{
+        .reader = counter_stream.reader,
+        .writer = &held.interface,
+    };
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    var first: SendTask = .{ .sender = snd, .payload = "one" };
+    defer first.deinit();
+    var second: SendTask = .{ .sender = snd, .payload = "two" };
+    defer second.deinit();
+    var first_future = try io.concurrent(SendTask.run, .{&first});
+    var second_future = try io.concurrent(SendTask.run, .{&second});
+
+    // The first delivery writes its transfer frame and waits for its
+    // disposition. The second delivery then writes its transfer frame, and
+    // the writer holds it. The test carries no assertion until the release
+    // below, so that every failure path ends the two tasks before the
+    // sender goes away.
+    held.blocked.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+
+    // The disposition of the first delivery arrives while the second write
+    // waits. The write does not hold `deliveries_mutex`, so the router task
+    // reads the queue and ends the first send. A write that held the lock
+    // would park the router task in it, and the wait below would end with
+    // the bound and not with the outcome.
+    gates[2].event.set(io);
+    const finished = waitFlagged(io, &first.done, &first.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // Release the held write, and end both tasks cleanly in every outcome.
+    held.release.set(io);
+    second_future.await(io);
+    first_future.await(io);
+
+    try testing.expect(held.blocked.isSet());
+    try testing.expect(finished);
+    try testing.expectEqual(@as(?anyerror, null), first.err);
+    try testing.expect(first.result.?.outcome == .accepted);
+    try testing.expectEqual(@as(?anyerror, null), second.err);
+    try testing.expect(second.result.?.outcome == .accepted);
+
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    try testing.expectEqual(@as(usize, 2), frames.count(.transfer));
+}
+
+test "a disposition that arrives before its entry is parked for the entry" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var snd: Sender = undefined;
+    snd.io = io;
+    snd.gpa = gpa;
+    snd.deliveries_mutex = .init;
+    snd.pending = .empty;
+    snd.first_write = true;
+    snd.parked = .{null} ** parked_slots;
+    snd.parked_len = 0;
+    defer snd.pending.deinit(gpa);
+
+    // Encode one disposition frame and read it back, so the call takes the
+    // memory of a frame the way the router task hands it over.
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try framing.writeFrame(
+        &sink.writer,
+        0,
+        .{ .disposition = .{
+            .role = .receiver,
+            .first = 3,
+            .settled = true,
+            .state = .{ .accepted = .{} },
+        } },
+        "",
+        connection_mod.default_max_frame_size,
+    );
+
+    var read_buf: [512]u8 = undefined;
+    var reader: std.Io.Reader = .fixed(sink.written());
+    const frame = try framing.readFrame(gpa, &reader, &read_buf, read_buf.len);
+
+    // The session stamps the delivery id inside the write, so the disposition
+    // can arrive before the table holds the entry. The frame waits in the
+    // queue.
+    snd.receiveDisposition(frame);
+    try testing.expectEqual(@as(usize, 1), snd.parked_len);
+
+    // A write that records another id leaves the parked frame in the queue,
+    // because a later delivery can name it.
+    try snd.pending.ensureUnusedCapacity(gpa, 2);
+    var other: Pending = .{};
+    snd.pending.putAssumeCapacity(7, &other);
+    snd.applyParked(7, &other);
+    try testing.expectEqual(@as(usize, 1), snd.parked_len);
+
+    // The write that records the named id takes the outcome, and the frame
+    // leaves the queue.
+    var pending: Pending = .{};
+    snd.pending.putAssumeCapacity(3, &pending);
+    defer {
+        if (pending.result) |*result| result.deinit();
+        if (other.result) |*result2| result2.deinit();
+    }
+    snd.applyParked(3, &pending);
+    try testing.expectEqual(@as(usize, 0), snd.parked_len);
+    try testing.expect(pending.result != null);
+    try testing.expect(pending.result.?.outcome == .accepted);
 }
 
 test "a received state leaves the delivery in flight" {
