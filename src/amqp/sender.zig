@@ -47,6 +47,11 @@
 //!
 //! The router task takes `deliveries_mutex` and `credit_mutex`. It never takes
 //! `send_mutex`, and it never takes a lock of the session, so no cycle exists.
+//!
+//! Section 2.5.6 makes the window of the remote peer flow control. A send that
+//! passes the window waits on `window_ready`, which the router task sets for
+//! every flow frame that reaches the link and for the end of the link, in the
+//! way that `credit_ready` waits for the credit of section 2.6.7.
 
 const std = @import("std");
 
@@ -236,6 +241,13 @@ pub const Sender = struct {
     /// The deliveries that wait for a disposition, by delivery id.
     pending: std.AutoHashMapUnmanaged(u32, *Pending),
 
+    /// The event that the router task sets when a `flow` frame arrives, or
+    /// when the link ends. Section 2.5.6 makes the window of the remote peer
+    /// flow control, so a transfer that passes it waits on this event for a
+    /// flow frame that opens it, in the way that `credit_ready` waits for the
+    /// credit of section 2.6.7.
+    window_ready: Io.Event,
+
     /// The lock that guards the four fields below and `credit_ready`.
     credit_mutex: Io.Mutex,
     /// The condition that a `send` without credit waits on.
@@ -309,6 +321,7 @@ pub const Sender = struct {
             .send_mutex = .init,
             .deliveries_mutex = .init,
             .pending = .empty,
+            .window_ready = .unset,
             .credit_mutex = .init,
             .credit_ready = .init,
             // Section 2.6.7: "The link-credit and available variables are
@@ -504,7 +517,7 @@ pub const Sender = struct {
         try self.reserveCredit(deadline);
 
         var pending: Pending = .{};
-        const delivery_id = try self.transmit(payload, options.message_format, &pending);
+        const delivery_id = try self.transmit(payload, options.message_format, &pending, deadline);
         return self.awaitOutcome(delivery_id, &pending, deadline);
     }
 
@@ -564,11 +577,18 @@ pub const Sender = struct {
     ///
     /// Section 2.6.14: "messages transferred along a single link MUST NOT be
     /// interleaved", so the call holds `send_mutex` across every frame.
+    ///
+    /// Section 2.5.6 makes the window of the remote peer flow control, so a
+    /// transfer frame that passes the window waits for a flow frame that opens
+    /// it, in the way that `reserveCredit` waits for the link credit. The
+    /// wait reports `error.Timeout` when the deadline of the send passes and
+    /// the window stays shut.
     fn transmit(
         self: *Sender,
         payload: []const u8,
         message_format: u32,
         pending: *Pending,
+        deadline: Deadline,
     ) SendError!u32 {
         try self.send_mutex.lock(self.io);
         defer self.send_mutex.unlock(self.io);
@@ -591,12 +611,38 @@ pub const Sender = struct {
         head.more = if (split) true else null;
         const chunk = if (split) payload[0..budget.first] else payload;
 
-        const delivery_id = self.sendFirst(head, chunk, pending) catch |err| {
-            // No octet of the delivery reached the wire, so the credit goes
-            // back to the link.
-            self.releaseCredit();
-            return err;
-        };
+        // The retry is safe, because the session checks the window before it
+        // stamps the delivery id and before it writes the frame, so a frame
+        // that the window refused leaves no trace.
+        var delivery_id: u32 = undefined;
+        while (true) {
+            if (self.link.failure()) |f| {
+                // No octet of the delivery reached the wire, so the credit
+                // goes back to the link.
+                self.releaseCredit();
+                return f.err;
+            }
+            self.window_ready.reset();
+            const id = self.sendFirst(head, chunk, pending) catch |err| {
+                if (err != error.RemoteWindowClosed) {
+                    // No octet of the delivery reached the wire, so the credit
+                    // goes back to the link.
+                    self.releaseCredit();
+                    return err;
+                }
+                if (deadline.passed(self.io)) {
+                    self.releaseCredit();
+                    return error.Timeout;
+                }
+                self.waitWindowRoom(deadline) catch |wait_err| {
+                    self.releaseCredit();
+                    return wait_err;
+                };
+                continue;
+            };
+            delivery_id = id;
+            break;
+        }
         if (!split) return delivery_id;
         errdefer self.forget(delivery_id, pending);
 
@@ -609,30 +655,68 @@ pub const Sender = struct {
                 .handle = self.link.handle,
                 .more = if (last) null else true,
             };
-            self.link.session.sendTransfer(body, payload[offset..][0..take]) catch |err| {
-                // Part of the delivery is on the wire, so the remote peer sits
-                // in the SENDING state of figure 2.58. Section 2.6.14 lets the
-                // sender abort the delivery, and the receiver then discards
-                // every octet that arrived.
-                //
-                // An abort that fails leaves that delivery open at the remote
-                // peer, and no later frame can close it. A second delivery
-                // would then start inside the open one, which section 2.6.14
-                // forbids, and its delivery id would land on a continuation
-                // frame, which section 2.7.5 names an error. The link
-                // therefore ends here, so that no later send interleaves.
-                self.abort() catch {
-                    self.link.fail(
-                        error.LinkPartialDelivery,
-                        session_mod.condition.internal_error,
-                        "a delivery stopped part way and the abort failed",
-                    );
+            const slice = payload[offset..][0..take];
+            while (true) {
+                // A link that ended here needs no abort: the reason of the
+                // link already ends every later send, and an abort that names
+                // a handle the remote peer detached would be a frame of an
+                // unattached handle.
+                if (self.link.failure()) |f| return f.err;
+                self.window_ready.reset();
+                self.link.session.sendTransfer(body, slice) catch |err| {
+                    if (err != error.RemoteWindowClosed) return self.stopDelivery(err);
+                    if (deadline.passed(self.io)) return self.stopDelivery(error.Timeout);
+                    self.waitWindowRoom(deadline) catch |wait_err| {
+                        return self.stopDelivery(wait_err);
+                    };
+                    continue;
                 };
-                return err;
-            };
+                break;
+            }
             offset += take;
         }
         return delivery_id;
+    }
+
+    /// Waits for the `flow` frame that the router task announces, so that a
+    /// transfer which passed the window of the remote peer reads the window
+    /// one time more.
+    ///
+    /// A flow frame that names no handle updates the window of section 2.5.6
+    /// without reaching the queue of this link, so it sets no event here. A
+    /// send that depends on such a frame alone waits until the deadline of
+    /// the call, and it reads the window one time more at that point: the
+    /// send proceeds when the window opened, and it ends with `error.Timeout`
+    /// when it did not. The wait reports `error.Canceled` only; a spurious
+    /// wakeup and the deadline passing look alike, so the caller reads the
+    /// clock and the link state one time more.
+    fn waitWindowRoom(self: *Sender, deadline: Deadline) SendError!void {
+        self.window_ready.waitTimeout(self.io, deadline.timeout()) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => {},
+        };
+    }
+
+    /// Ends a delivery that stopped part way, and returns its error.
+    ///
+    /// Part of the delivery is on the wire, so the remote peer sits in the
+    /// SENDING state of figure 2.58. Section 2.6.14 lets the sender abort the
+    /// delivery, and the receiver then discards every octet that arrived.
+    ///
+    /// An abort that fails leaves that delivery open at the remote peer, and
+    /// no later frame can close it. A second delivery would then start inside
+    /// the open one, which section 2.6.14 forbids, and its delivery id would
+    /// land on a continuation frame, which section 2.7.5 names an error. The
+    /// link therefore ends here, so that no later send interleaves.
+    fn stopDelivery(self: *Sender, err: SendError) SendError {
+        self.abort() catch {
+            self.link.fail(
+                error.LinkPartialDelivery,
+                session_mod.condition.internal_error,
+                "a delivery stopped part way and the abort failed",
+            );
+        };
+        return err;
     }
 
     /// Writes the first transfer frame of a delivery and records the delivery.
@@ -841,11 +925,17 @@ pub const Sender = struct {
             // parks in `getOne` forever. `Link.detach` cancels the group and
             // waits for the task, so it would never return. `recancel` arms
             // the request again, and the next wait then ends the router.
-            .flow => |performative| if (self.receiveFlow(performative)) |answer| {
-                self.link.session.sendFlow(answer) catch |err| switch (err) {
-                    error.Canceled => self.io.recancel(),
-                    else => {},
-                };
+            .flow => |performative| {
+                // The session updated the window of section 2.5.6 before it
+                // handed this frame to the link, so a send that waits for room
+                // in the window reads it one time more.
+                self.window_ready.set(self.io);
+                if (self.receiveFlow(performative)) |answer| {
+                    self.link.session.sendFlow(answer) catch |err| switch (err) {
+                        error.Canceled => self.io.recancel(),
+                        else => {},
+                    };
+                }
             },
             .disposition => |performative| self.receiveDisposition(performative),
             else => {},
@@ -855,6 +945,10 @@ pub const Sender = struct {
     /// Wakes every task that waits inside the sender, because the link ended.
     fn onEnd(context: *anyopaque) void {
         const self: *Sender = @ptrCast(@alignCast(context));
+
+        // The send that waits for the remote window reads the reason of the
+        // link one time more after this wake.
+        self.window_ready.set(self.io);
 
         {
             self.deliveries_mutex.lockUncancelable(self.io);
@@ -2525,7 +2619,7 @@ test "a split delivery with a delivery id above zero still fits the frame size" 
     try testing.expect(second.outcome == .accepted);
 }
 
-test "a split delivery that the remote window stops ends the link" {
+test "a split delivery waits for a flow that opens the remote window" {
     const gpa = testing.allocator;
     const io = testing.io;
     var watchdog = startWatchdog(io);
@@ -2541,9 +2635,100 @@ test "a split delivery that the remote window stops ends the link" {
     defer sink.deinit();
     try scriptOpen(&sink, 512);
     const begin_at = sink.written().len;
-    // The remote peer opens an incoming window of two frames, and the delivery
-    // takes three. The third transfer therefore stops, and the abort of
-    // section 2.6.14 stops for the same reason.
+    // The remote peer opens an incoming window of two frames, and the
+    // delivery takes three. The third transfer therefore passes the window.
+    try appendFrame(&sink, 0, .{ .begin = .{
+        .remote_channel = 0,
+        .next_outgoing_id = 0,
+        .incoming_window = 2,
+        .outgoing_window = 200,
+    } }, "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 2,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 5,
+    } }, "");
+    const open_at = sink.written().len;
+    // Section 2.5.6: the receiver replenishes the window with a flow frame.
+    // This one opens a window of 100 frames.
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 100,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 5,
+    } }, "");
+    const disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(0, .{ .accepted = .{} }), "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        // The opening flow follows the two transfer frames that fill the
+        // window of two.
+        .{ .at = open_at, .after_frames = 5 },
+        // The delivery takes three frames, so the disposition follows frame 6.
+        .{ .at = disposition_at, .after_frames = 6 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The send waits for the flow that opens the window, and the delivery
+    // completes once the window opens. A send that ended the link at the
+    // closed window would fail this call with LinkPartialDelivery.
+    const result = try snd.send(&payload, .{});
+    defer result.deinit();
+    try testing.expect(result.outcome == .accepted);
+    try testing.expect(snd.link.failure() == null);
+
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    var sent: std.ArrayListUnmanaged(SentFrame) = .empty;
+    defer sent.deinit(gpa);
+    try frames.all(.transfer, &sent);
+    try testing.expectEqual(@as(usize, 3), sent.items.len);
+}
+
+test "a split delivery whose window stays shut ends with a timeout and ends the link" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var payload: [1200]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, 512);
+    const begin_at = sink.written().len;
+    // The remote peer opens an incoming window of two frames, and the
+    // delivery takes three. The third transfer passes the window and waits
+    // for a flow frame that opens it, which the script never sends.
     try appendFrame(&sink, 0, .{ .begin = .{
         .remote_channel = 0,
         .next_outgoing_id = 0,
@@ -2582,7 +2767,12 @@ test "a split delivery that the remote window stops ends the link" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.RemoteWindowClosed, snd.send(&payload, .{}));
+    // The timeout is short, so the test ends with a name and not with the
+    // watchdog kill. The delivery stops part way, and the abort of section
+    // 2.6.14 stops for the same reason: the window is shut.
+    try testing.expectError(error.Timeout, snd.send(&payload, .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } },
+    }));
 
     // The remote peer holds an open delivery that no frame can close, so the
     // link refuses every later send. A link that stayed usable would start a
