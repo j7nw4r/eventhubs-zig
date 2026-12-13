@@ -277,6 +277,11 @@ pub const Sender = struct {
     /// exactly-once settlement as a non-goal, and an answer that names second
     /// fails the handshake instead.
     ///
+    /// The call returns `error.LinkRefused` when the remote peer answers with
+    /// no target. Section 2.6.3 makes a null local terminus the answer of a
+    /// peer that refuses the link, and the target is the local terminus of
+    /// the remote receiver.
+    ///
     /// The call takes the allocator and the `Io` of the session, so that every
     /// layer shares both. The caller owns every slice of `options`, and the
     /// slices must live until this call returns.
@@ -374,6 +379,24 @@ pub const Sender = struct {
                 };
                 return error.LinkRemoteError;
             }
+        }
+
+        // Section 2.6.3: a peer that will not create a terminus answers with
+        // a null local terminus and then detaches. The local terminus of the
+        // remote receiver is the target, so a missing target refuses this
+        // link, and the handshake must not report success when that detach
+        // arrives after the wait above.
+        if (self.link.remote.target_absent) {
+            self.link.fail(
+                error.LinkRefused,
+                null,
+                "the attach frame of the remote peer carried no target",
+            );
+            self.link.detach(.{ .closed = true }, options.link.detach_timeout) catch |err| switch (err) {
+                error.Canceled => self.io.recancel(),
+                else => {},
+            };
+            return error.LinkRefused;
         }
         return self;
     }
@@ -1268,6 +1291,61 @@ test "attach refuses a remote that answers with rcv-settle-mode second" {
     // refused link draws one detach frame and no credit.
     var frames: SentFrames = try .parse(gpa, peer.sent());
     defer frames.deinit();
+    try testing.expectEqual(@as(usize, 1), frames.count(.detach));
+}
+
+test "attach reports a link that the remote peer refused with no target" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    // Section 2.6.3: a peer that will not create a terminus answers with a
+    // null local terminus and then detaches. The local terminus of the
+    // remote receiver is the target.
+    try appendFrame(&sink, 0, .{ .attach = .{
+        .name = "link-one",
+        .handle = 7,
+        .role = .receiver,
+        .snd_settle_mode = .unsettled,
+        .rcv_settle_mode = .first,
+        .source = .{ .address = .{ .string = "link-one" } },
+        .target = null,
+    } }, "");
+    try appendFrame(&sink, 0, .{ .detach = .{ .handle = 7, .closed = true } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    try testing.expectError(error.LinkRefused, Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } }));
+
+    // The refused link must draw the detach of section 2.6.5 and no credit.
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    try testing.expectEqual(@as(usize, 0), frames.count(.flow));
     try testing.expectEqual(@as(usize, 1), frames.count(.detach));
 }
 
