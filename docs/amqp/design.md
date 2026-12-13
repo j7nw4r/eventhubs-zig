@@ -11,15 +11,20 @@ Every client takes an `std.Io` at construction and stores it. The module
 never creates an `Io` of its own, and it never spawns an OS thread
 directly: all concurrency goes through the `Io` the caller supplies.
 
-One `Connection` owns the socket and runs two tasks on the caller's `Io`:
+One `Connection` owns the socket and runs its tasks on the caller's `Io`:
 
 - A demultiplexer task. It owns the socket read side, reads frames, and
   routes each frame to the per-session `Io.Queue` that the frame's channel
   names. The read side of the socket has exactly one owner, which is what
-  keeps frame reads correct under concurrent sends.
+  keeps frame reads correct under concurrent sends. The put to a queue is
+  bounded, so a session that stopped consuming cannot wedge the task.
 - A heartbeat task. It sends empty frames on the idle interval the
   connection negotiated, so the connection stays alive while the caller is
-  idle.
+  idle. `open` starts it only when the remote peer asks for an idle
+  timeout.
+- An idle watchdog task. It ends the connection when the remote peer sends
+  no frame within the idle timeout that this peer advertised, per section
+  2.4.5. `open` starts it only when this peer asks for an idle timeout.
 
 Writers share the socket behind an `Io.Mutex`. A `Sender.send`, a
 `Receiver.receive`, and a session flow frame can all write at once; the
