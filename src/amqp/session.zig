@@ -438,7 +438,9 @@ pub const Options = struct {
     desired_capabilities: ?[]const Symbol = null,
     /// The properties of the session. The caller supplies every entry.
     properties: ?[]const MapEntry = null,
-    /// The time that `end` waits for the end frame of the remote peer.
+    /// The time that `end` waits for the end frame of the remote peer. A
+    /// begin answer that misses a mandatory field bounds its wait for the
+    /// end answer of the remote peer with the same value.
     end_timeout: Io.Timeout = default_end_timeout,
 };
 
@@ -521,6 +523,9 @@ const LinkEntry = struct {
 /// Build it with `begin` and free it with `deinit`. The value must not move,
 /// because the router task holds a pointer to it, so `begin` puts it on the
 /// heap.
+///
+/// One task at a time calls `end`. The channel release guard is atomic, but
+/// the router stop of the end handshake is not built for two callers.
 pub const Session = struct {
     gpa: Allocator,
     io: Io,
@@ -558,7 +563,11 @@ pub const Session = struct {
     /// True after the router task read the end frame of the remote peer.
     remote_end_seen: std.atomic.Value(bool),
     /// True after `end` or `deinit` removed the channel from the connection.
-    unregistered: bool,
+    ///
+    /// The flag is atomic, because the router task, `end`, and `deinit` reach
+    /// the guard of `releaseChannelsOnce` from different tasks, and the
+    /// compare-and-swap gives the channels back exactly one time.
+    unregistered: std.atomic.Value(bool),
 
     /// True while the router task discards frames. Section 2.5.4. The router
     /// task is the only reader and the only writer.
@@ -628,7 +637,7 @@ pub const Session = struct {
             .failure_description = null,
             .ended = .unset,
             .remote_end_seen = .init(false),
-            .unregistered = false,
+            .unregistered = .init(false),
             .discarding = false,
             .group = .init,
             .end_timeout = options.end_timeout,
@@ -714,11 +723,12 @@ pub const Session = struct {
     /// handshake that fails sees no end frame, and `unregisterChannel` then
     /// removes the binding itself.
     ///
-    /// `unregistered` is a plain bool, because the router task writes it and
-    /// `end` and `deinit` read it only after `stopRouter` joined that task.
+    /// The guard is an atomic flag, because the router task, `end`, and
+    /// `deinit` can reach it from different tasks. The compare-and-swap lets
+    /// exactly one of them give the channels back, and the loser returns at
+    /// once.
     fn releaseChannelsOnce(self: *Session) void {
-        if (self.unregistered) return;
-        self.unregistered = true;
+        if (self.unregistered.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
         self.releaseChannels();
     }
 
@@ -772,6 +782,16 @@ pub const Session = struct {
                             .condition = .of(condition.not_allowed),
                             .description = "the begin frame left out a mandatory field",
                         }) catch {};
+                        // Section 2.5.2: the remote peer answers the end frame
+                        // with an end frame, and the answer arrives on the
+                        // channel of the remote peer. The demultiplexer routes
+                        // it by the binding of this session and removes the
+                        // binding when it does, so the release waits for the
+                        // answer, in the way that `end` does. A release before
+                        // the answer would leave it on a channel that no
+                        // session holds, and the connection would end with a
+                        // protocol error.
+                        self.waitForEndAnswer();
                         self.releaseChannelsOnce();
                         return error.MissingField;
                     };
@@ -796,6 +816,50 @@ pub const Session = struct {
                     self.releaseChannelsOnce();
                     return error.SessionProtocolError;
                 },
+            }
+        }
+    }
+
+    /// Waits for the end frame that answers the end frame of a failed begin.
+    ///
+    /// One task reads the channel queue until the end frame arrives, and it
+    /// wakes the caller at that moment, in the way that the router task of a
+    /// live session does. The caller waits on the `ended` event with the end
+    /// timeout and then joins the reader, so a peer that never answers cannot
+    /// hold the call forever, and every task that names the session has
+    /// finished by the time the caller proceeds.
+    ///
+    /// A cancel request that lands in the wait ends it like the timeout: the
+    /// caller proceeds to the release, and the missing field stays the
+    /// reported error.
+    fn waitForEndAnswer(self: *Session) void {
+        // Without a task there is no deadline for the wait, and the call
+        // then gives the channels back at once, as it did before the wait
+        // existed.
+        self.group.concurrent(self.io, readEndAnswer, .{self}) catch return;
+        self.ended.waitTimeout(self.io, self.end_timeout) catch {};
+        self.group.cancel(self.io);
+    }
+
+    /// Reads the channel queue until the end frame arrives, and wakes the
+    /// caller of `waitForEndAnswer`.
+    ///
+    /// Every other frame is discarded: the peer already broke the protocol
+    /// with the begin frame that missed a mandatory field, and the session
+    /// reports that error either way.
+    fn readEndAnswer(self: *Session) void {
+        while (true) {
+            var frame = self.queue.getOne(self.io) catch {
+                // The connection ended under the wait, or a cancel request
+                // reached the task. Wake the caller either way.
+                self.ended.set(self.io);
+                return;
+            };
+            defer frame.deinit();
+            const body = frame.body orelse continue;
+            if (body == .end) {
+                self.ended.set(self.io);
+                return;
             }
         }
     }
@@ -1162,9 +1226,9 @@ pub const Session = struct {
     /// within `Options.end_timeout`. It ends the session either way, so every
     /// link wakes.
     ///
-    /// One task calls this. Two tasks that call it together race the guard of
-    /// `releaseChannelsOnce`, and the loser then calls `unregisterChannel` a
-    /// second time, which returns at once on the key that is already gone.
+    /// One task calls this. The guard of `releaseChannelsOnce` is atomic, so
+    /// even two tasks that call it together give the channels back one time;
+    /// the router stop is the part that two callers cannot share.
     ///
     /// After the call the session touches the connection no more, except for
     /// the `unregisterChannel` of `deinit`.
@@ -1191,9 +1255,13 @@ pub const Session = struct {
 
         self.stopRouter();
 
-        // Section 2.5.2 frees the channel only when the end frame of the remote
-        // peer arrived. The router task normally did that already.
-        if (self.remote_end_seen.load(.acquire)) self.releaseChannelsOnce();
+        // Section 2.5.2 frees the channel when the end frame of the remote
+        // peer arrived, and the router task normally did that already. A
+        // timeout means that no answer will arrive, and the local number
+        // would stay registered until `Connection.deinit` otherwise, so one
+        // number leaks for each session whose peer never answered. Give the
+        // channel back on that path too.
+        if (self.remote_end_seen.load(.acquire) or timed_out) self.releaseChannelsOnce();
 
         if (timed_out) return error.Timeout;
 
@@ -2509,6 +2577,51 @@ test "the end handshake sends one end frame and frees the channel" {
     try connection.registerChannel(0, &other);
 }
 
+test "the end timeout frees the channel number" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: Storage = try .init(gpa, 4);
+    defer storage.deinit(gpa);
+
+    // The peer answers the begin and then never sends an end frame, so the
+    // end handshake times out. The local channel number would stay
+    // registered until `Connection.deinit` otherwise, and one number leaks
+    // for each session whose peer never answered.
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink);
+    const gate_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+
+    var gates = [_]Gate{.{ .at = gate_at, .after_frames = 2 }};
+    var peer: Peer = .init(gpa, io, sink.written(), &gates, .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
+    const session = try Session.begin(connection, &storage, .{
+        .incoming_window = 4,
+        .end_timeout = timeout,
+    });
+    defer session.deinit();
+
+    try testing.expectError(error.Timeout, session.end(null));
+    try testing.expectEqual(Error.SessionEnded, session.failure().?.err);
+
+    // The channel number is free for the next session, in the way that the
+    // end handshake frees it.
+    var buf: [1]Frame = undefined;
+    var other: FrameQueue = .init(&buf);
+    try connection.registerChannel(0, &other);
+    try testing.expect(connection.failure() == null);
+}
+
 test "a peer that refuses the session ends it with an error" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3348,7 +3461,8 @@ test "a begin answer without a mandatory field gives the channels back" {
 
     // Section 2.7.2 makes `incoming-window` mandatory on a begin frame. The
     // demultiplexer bound its channel 7 to this session before the session read
-    // the frame, so the failed begin must give both numbers back.
+    // the frame, so the failed begin sends an end frame and holds the binding
+    // until the answer of the peer arrives.
     var sink: Writer.Allocating = .init(gpa);
     defer sink.deinit();
     try scriptOpen(&sink);
@@ -3358,8 +3472,16 @@ test "a begin answer without a mandatory field gives the channels back" {
         .next_outgoing_id = 0,
         .outgoing_window = 100,
     } }, "");
+    const answer_at = sink.written().len;
+    // Section 2.5.2: the peer answers the end frame of this endpoint with an
+    // end frame of its own. The answer arrives after the end frame of this
+    // endpoint, which is the third frame on the wire.
+    try appendFrame(&sink, 7, .{ .end = .{} }, "");
 
-    var gates = [_]Gate{.{ .at = gate_at, .after_frames = 2 }};
+    var gates = [_]Gate{
+        .{ .at = gate_at, .after_frames = 2 },
+        .{ .at = answer_at, .after_frames = 3 },
+    };
     var peer: Peer = .init(gpa, io, sink.written(), &gates, .wait);
     defer peer.deinit();
     const stream = peer.ready();
@@ -3383,12 +3505,68 @@ test "a begin answer without a mandatory field gives the channels back" {
         frame.body.?.end.error_condition.?.condition.?.text,
     );
 
+    // The answer of the end frame must not end the connection. The release
+    // waited for it, so the answer reached a channel that this session still
+    // held, and the demultiplexer removed the binding as it routed the frame.
+    // A release before the answer would leave it on a channel that no session
+    // holds, and the connection would end with a protocol error.
+    _ = connection.done.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } },
+    ) catch {};
+    try testing.expect(connection.failure() == null);
+
     // The channel of this peer is free for the next session.
     var buf: [1]Frame = undefined;
     var other: FrameQueue = .init(&buf);
     try connection.registerChannel(0, &other);
     // The binding of the channel of the remote peer is gone with it.
     try testing.expectEqual(@as(u32, 0), connection.remote_channels.count());
+}
+
+test "a failed begin gives the channels back when no end answer arrives" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: Storage = try .init(gpa, 4);
+    defer storage.deinit(gpa);
+
+    // The peer sends a begin that misses a mandatory field and then never
+    // answers the end frame. The wait of the failed begin carries the end
+    // timeout, so the call returns instead of holding the binding forever.
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink);
+    const gate_at = sink.written().len;
+    try appendFrame(&sink, 7, .{ .begin = .{
+        .remote_channel = 0,
+        .next_outgoing_id = 0,
+        .outgoing_window = 100,
+    } }, "");
+
+    var gates = [_]Gate{.{ .at = gate_at, .after_frames = 2 }};
+    var peer: Peer = .init(gpa, io, sink.written(), &gates, .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
+    try testing.expectError(
+        error.MissingField,
+        Session.begin(connection, &storage, .{ .incoming_window = 4, .end_timeout = timeout }),
+    );
+
+    // The channel of this peer is free for the next session, and the
+    // binding of the channel of the remote peer went with it.
+    var buf: [1]Frame = undefined;
+    var other: FrameQueue = .init(&buf);
+    try connection.registerChannel(0, &other);
+    try testing.expectEqual(@as(u32, 0), connection.remote_channels.count());
+    try testing.expect(connection.failure() == null);
 }
 
 test "a queue smaller than the incoming window is refused" {
