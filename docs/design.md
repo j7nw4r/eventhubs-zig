@@ -466,9 +466,11 @@ As-built deviations recorded in the merged PRs:
   reconnect_connection row of owner decision D28); the facade operations
   re-dial lazily on the next call, and the sender and receiver recovery
   paths re-dial before the re-attach, with the CBS audience
-  re-authorized on the fresh client. Recovery and attach are serialized
-  on one mutex instead of the Rust generation lock (owner decision D29
-  simplification).
+  re-authorized on the fresh client. A retired bundle stays allocated
+  until the client teardown: the dead links free their handles on their
+  session, and those frees can land after the re-dial. Recovery and
+  attach are serialized on one mutex instead of the Rust generation lock
+  (owner decision D29 simplification).
 - **Receive timeout semantics (D9, step 19, PR #53).** `receiveBatch`
   returns an empty batch when `max_wait` passes with no event, following
   .NET, instead of the Rust terminal-timeout shape. The delivery model is

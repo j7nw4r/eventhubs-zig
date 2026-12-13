@@ -217,6 +217,14 @@ pub const Client = struct {
     /// endpoint with the production path.
     bundle_source: ?BundleSource = null,
 
+    /// The bundles retired by re-dials: a dead bundle stays allocated
+    /// until the client teardown, because the producer and receiver links
+    /// that died with it free their handles on their session (the local
+    /// free of a link gives the handle back), and those frees can land
+    /// after the re-dial. The ownership contract frees the producer and
+    /// the receiver before the client, so no link outlives the teardown.
+    retired: std.ArrayListUnmanaged(*Bundle) = .empty,
+
     /// The mutex that serializes the re-dial: two tasks that find the
     /// bundle dead re-dial once, and a close cannot race a re-dial.
     redial_mutex: Io.Mutex = .init,
@@ -403,10 +411,19 @@ pub const Client = struct {
 
         const old = self.bundle;
         self.bundle = fresh;
-        // The dead bundle dies without the handshakes: the connection is
-        // gone, and a handshake cannot run on it.
-        old.deinit(self.gpa, false);
-        self.gpa.destroy(old);
+        // The dead bundle retires instead of dying here: the links that
+        // died with it free their handles on their session, and those
+        // frees can land after the re-dial (a cached sender or receiver
+        // of another path, or the teardown of the layer itself). The
+        // bundle stays allocated until the client teardown, which runs
+        // after every layer is freed by the ownership contract. The
+        // handshakes never run on a dead bundle: the connection is gone.
+        self.retired.append(self.gpa, old) catch {
+            // The retirement list itself is out of memory: the bundle
+            // frees now, the best effort the failure allows.
+            old.deinit(self.gpa, false);
+            self.gpa.destroy(old);
+        };
     }
 
     /// Close the client politely and free every resource it owns.
@@ -458,6 +475,15 @@ pub const Client = struct {
         self.bundle.deinit(self.gpa, graceful);
         self.gpa.destroy(self.bundle);
 
+        // The retired bundles free here: the ownership contract frees the
+        // producer and the receiver before the client, so no dead link
+        // references them any more.
+        for (self.retired.items) |bundle| {
+            bundle.deinit(self.gpa, false);
+            self.gpa.destroy(bundle);
+        }
+        self.retired.deinit(self.gpa);
+
         self.gpa.free(self.fqdn);
         self.gpa.free(self.event_hub);
         self.credential.deinit();
@@ -465,7 +491,22 @@ pub const Client = struct {
 
     /// Returns the internal handles for the layers that build links on the
     /// session of this client. See `Internals` for the ownership rules.
+    ///
+    /// A closed client has no live bundle: the handles come back
+    /// undefined, and every caller checks the closed flag before it uses
+    /// them. The call never touches the freed bundle, so the closed check
+    /// of the entry points runs on a valid value.
     pub fn internals(self: *Client) Internals {
+        if (self.closed) return .{
+            .gpa = self.gpa,
+            .io = self.io,
+            .session = undefined,
+            .cbs_client = undefined,
+            .fqdn = undefined,
+            .event_hub = undefined,
+            .credential = undefined,
+            .closed = true,
+        };
         return .{
             .gpa = self.gpa,
             .io = self.io,
@@ -598,25 +639,19 @@ fn openClient(gpa: Allocator, io: Io, target: Target) InitError!*Client {
     const event_hub = try gpa.dupe(u8, target.event_hub);
     errdefer gpa.free(event_hub);
 
-    // The bundle build runs before the client exists: a failed build
-    // leaves no client behind, and the endpoint copies free on the failure
-    // path below.
-    const bundle = buildBundle(gpa, io, .{
+    // The bundle build runs before the client exists: a failed build or a
+    // failed client allocation leaves no client behind, and the errdefers
+    // free the endpoint copies and the bundle on those paths. One cleanup
+    // per resource, in the reverse order of the registrations.
+    const bundle = try buildBundle(gpa, io, .{
         .fqdn = fqdn,
         .port = target.port,
         .tls = target.tls,
         .event_hub = event_hub,
         .credential = target.credential,
-    }) catch |err| {
-        gpa.free(fqdn);
-        gpa.free(event_hub);
-        return err;
-    };
-    // The failure paths below free what the client would own; on success
-    // the client owns the copies and frees them in its teardown.
+    });
+    errdefer gpa.destroy(bundle);
     errdefer bundle.deinit(gpa, false);
-    errdefer gpa.free(event_hub);
-    errdefer gpa.free(fqdn);
 
     const self = try gpa.create(Client);
     errdefer gpa.destroy(self);
@@ -655,7 +690,10 @@ fn buildBundle(
     errdefer transport.close();
 
     var open = try openArgs(gpa, target.fqdn);
-    errdefer open.deinit();
+    // The open frame is the only consumer of these values: the connection
+    // encodes them into the open frame and keeps no reference, so the
+    // build releases them on every path, success and failure alike.
+    defer open.deinit();
 
     const connection = try amqp.connection.Connection.open(
         gpa,

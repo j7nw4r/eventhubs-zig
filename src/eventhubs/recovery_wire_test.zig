@@ -170,9 +170,13 @@ const FrameCounter = struct {
         const self: *FrameCounter = @alignCast(@fieldParentPtr("interface", w));
         const bytes = w.buffered();
         if (bytes.len != 0) {
-            const count = self.frames.fetchAdd(1, .monotonic) + 1;
+            // The frame lands in the sink before the count publishes it:
+            // a reader that sees the count sees the bytes too. The count
+            // is the publication point, so it stores with release ordering
+            // and `waitForFrames` loads with acquire ordering.
             try self.inner.writeAll(bytes);
             _ = w.consumeAll();
+            const count = self.frames.fetchAdd(1, .release) + 1;
             for (self.gates) |*gate| {
                 if (gate.after_frames == count) gate.event.set(self.io);
             }
@@ -791,10 +795,12 @@ fn stopWatchdog(io: Io, future: *?Io.Future(void)) void {
     if (future.*) |*f| f.cancel(io);
 }
 
-/// Waits until the code under test wrote `count` frames.
+/// Waits until the code under test wrote `count` frames. The load reads
+/// the count with acquire ordering, which publishes the sink writes that
+/// happened before the matching release store in the flush.
 fn waitForFrames(io: Io, counter: *const FrameCounter, count: u32) !void {
     var waited: usize = 0;
-    while (counter.frames.load(.monotonic) < count) : (waited += 1) {
+    while (counter.frames.load(.acquire) < count) : (waited += 1) {
         if (waited == 5000) return error.Timeout;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -1025,6 +1031,145 @@ test "a connection drop mid-receive recovers and resumes at the next offset" {
     // client holds an empty registry, and the re-attach put the token
     // before it attached.
     try testing.expectEqual(@as(usize, 2), fixture.cbs_transport.puts);
+}
+
+// -------------------------------------------------------------------------
+// The failed re-authorization after a re-dial
+// -------------------------------------------------------------------------
+
+test "a failed re-authorization after a re-dial retries on the next receive" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // Wire one: the handshake, the attach answer, and one event.
+    var script = Script.init(gpa);
+    defer script.list.deinit(gpa);
+    try script.addHandshake();
+    try script.addAttachAnswer(false);
+    const first = try encodeEvent(gpa, "one", "0xA", 100);
+    defer gpa.free(first);
+    try script.addTransfer(1, first);
+
+    // Wire two: the re-dial handshake, the re-attach answer, the second
+    // event, and the detach answer of the deinit detach.
+    var script2 = Script.init(gpa);
+    defer script2.list.deinit(gpa);
+    try script2.addHandshake();
+    try script2.addAttachAnswer(false);
+    const second = try encodeEvent(gpa, "two", "0xB", 101);
+    defer gpa.free(second);
+    const transfer2_at = script2.here();
+    try script2.addTransfer(1, second);
+    try script2.addDetachAnswer();
+
+    var gates1 = [_]Gate{
+        .{ .at = script.begin_at, .after_frames = 2 },
+        .{ .at = attachAnswerOffset(script.list.items, script.begin_at), .after_frames = Gate.manual },
+    };
+    var gates2 = [_]Gate{
+        .{ .at = script2.begin_at, .after_frames = 2 },
+        .{ .at = attachAnswerOffset(script2.list.items, script2.begin_at), .after_frames = Gate.manual },
+        .{ .at = transfer2_at, .after_frames = 4 },
+        .{ .at = script2.detach_at, .after_frames = 5 },
+    };
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, io, try script.bytes(), &gates1, try script2.bytes(), &gates2);
+    defer fixture.deinit(gpa);
+
+    const rcv = try initReceiver(gpa, io, &fixture, &gates1[1], "0", null);
+    defer rcv.deinit();
+
+    // The first receive gets the first event, and the cursor holds its
+    // offset, exclusive.
+    var batch1 = try rcv.receiveBatch(1, 5000, null);
+    defer batch1.deinit();
+    try testing.expectEqual(@as(usize, 1), batch1.events.len);
+
+    // The drop: the scripted peer ends the stream.
+    fixture.peer.hold.set(io);
+    try waitForConnectionDead(io, fixture.client);
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    // The CBS fake refuses the token: the re-dial of the recovery runs,
+    // and the re-authorization of the fresh CBS client fails. The receive
+    // surfaces the error, and the receiver stays without a link.
+    fixture.cbs_transport.status_code = 401;
+
+    const ReceiveRun = struct {
+        receiver: *consumer_mod.PartitionReceiver,
+        result: ?anyerror = null,
+        batch: ?consumer_mod.ReceivedEventBatch = null,
+
+        fn run(self: *@This()) void {
+            const batch = self.receiver.receiveBatch(1, 5000, null) catch |err| {
+                self.result = err;
+                return;
+            };
+            self.batch = batch;
+        }
+    };
+    var run2: ReceiveRun = .{ .receiver = rcv };
+    var future2 = try io.concurrent(ReceiveRun.run, .{&run2});
+    _ = future2.await(io);
+    try testing.expect(run2.result != null);
+    try testing.expect(run2.batch == null);
+
+    // The endpoint is well again: the next receive re-dials nothing (the
+    // bundle is live), re-authorizes the audience against the fresh CBS
+    // client, and the re-attach lands on it. The re-attach runs in a
+    // worker task, and the test patches its attach answer.
+    fixture.cbs_transport.status_code = 202;
+
+    var run3: ReceiveRun = .{ .receiver = rcv };
+    var future3 = try io.concurrent(ReceiveRun.run, .{&run3});
+
+    // The re-attach writes its attach frame on wire two as the third
+    // frame: the re-dial of the failed receive already wrote the open and
+    // the begin frame.
+    try waitForFrames(io, &fixture.counter2, 3);
+    const name2 = try attachNameOnWire(gpa, fixture.mock2.sent(), 1);
+    defer gpa.free(name2);
+    try patchAttachName(fixture.script2, name2);
+    gates2[1].event.set(io);
+
+    _ = future3.await(io);
+
+    // The receive recovered: the batch carries the second event, and the
+    // cursor advanced to its offset.
+    try testing.expectEqual(@as(?anyerror, null), run3.result);
+    var batch3 = run3.batch orelse return error.TestUnexpectedResult;
+    defer batch3.deinit();
+    try testing.expectEqual(@as(usize, 1), batch3.events.len);
+    try testing.expectEqualStrings("two", batch3.events[0].body);
+    try testing.expectEqualDeep(consumer_mod.EventPosition{
+        .offset = .{ .value = "0xB", .inclusive = false },
+    }, rcv.currentPosition());
+
+    // Three put-token round trips: the init authorization, the failed
+    // re-authorization of the fresh client, and the retry of the next
+    // receive. The re-attach filter carries the resumed cursor.
+    try testing.expectEqual(@as(usize, 3), fixture.cbs_transport.puts);
+    var wire2 = try SentFrames.parse(gpa, fixture.mock2.sent());
+    defer wire2.deinit();
+    const reattach = blk: {
+        for (wire2.frames.items) |frame| {
+            const body = frame.body orelse continue;
+            switch (body) {
+                .attach => |a| break :blk a,
+                else => continue,
+            }
+        }
+        return error.TestUnexpectedResult;
+    };
+    const filter = reattach.source.?.filter orelse return error.TestUnexpectedResult;
+    try testing.expect(filter[0].value == .described);
+    try testing.expectEqualStrings(
+        "amqp.annotation.x-opt-offset > '0xA'",
+        filter[0].value.described.value.string,
+    );
 }
 
 // -------------------------------------------------------------------------

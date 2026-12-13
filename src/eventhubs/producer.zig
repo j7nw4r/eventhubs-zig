@@ -254,7 +254,10 @@ pub fn outcomeFailure(outcome: amqp.Outcome) ?Failure {
 /// that carries a condition drives both the error mapping and the recovery
 /// action, exactly like a rejected outcome. A size violation is terminal,
 /// because the link max will not change under the retry. A local timeout is
-/// retryable, with the at-least-once caveat the loop documents. Every other
+/// retryable, with the at-least-once caveat the loop documents. A failed
+/// sender that carries no condition died with its session or connection:
+/// a socket drop or an end of stream, not a link-level error, so the
+/// action reconnects the connection and the recovery re-dials. Every other
 /// failure without a condition is a communication problem that the retry
 /// loop treats as transient; the budget bounds the retries.
 fn classifySendError(err: anyerror, sender: *amqp.Sender, payload_len: usize) Failure {
@@ -281,6 +284,11 @@ fn classifySendError(err: anyerror, sender: *amqp.Sender, payload_len: usize) Fa
                 .condition = ec,
             };
         }
+        // The link failed without a condition: the session or the
+        // connection underneath it died. The connection level of the
+        // recovery re-dials, so the send loop reconnects instead of
+        // retrying the dead sender.
+        return .{ .err = error.ServiceCommunicationProblem, .action = .reconnect_connection };
     }
     return .{ .err = error.ServiceCommunicationProblem, .action = .retry };
 }
@@ -571,6 +579,14 @@ pub const ProducerClient = struct {
         defer self.senders_mutex.unlock(self.io);
 
         if (self.senders.get(path)) |entry| return entry.sender;
+
+        // The connection level of the recovery of design.md step 20: a
+        // dead bundle re-dials here, so the attach lands on a live
+        // session. The recovery path of a failed send already ensures
+        // this; the acquisition after a re-dial that failed earlier (the
+        // endpoint was down then) is the other path that reaches a dead
+        // bundle.
+        _ = try self.client.ensureLive();
 
         const intern = self.client.internals();
         const audience = try std.fmt.allocPrint(

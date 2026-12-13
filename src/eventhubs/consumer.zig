@@ -111,6 +111,7 @@ const std = @import("std");
 const amqp = @import("amqp");
 const client_mod = @import("client.zig");
 const credential_mod = @import("auth/credential.zig");
+const cbs = @import("auth/cbs.zig");
 const errors = @import("errors.zig");
 const event_data = @import("event_data.zig");
 const recoverable = @import("recoverable.zig");
@@ -366,6 +367,13 @@ pub const PartitionReceiver = struct {
     audience: []u8,
     /// The credential shim the CBS authorization runs through.
     shim: *DelegatedCredential,
+    /// The CBS client the audience was last authorized against. A re-dial
+    /// replaces the CBS client, and the fresh registry holds no token, so
+    /// the re-attach re-authorizes whenever this pointer differs from the
+    /// live one. The comparison is a pointer value: the retired bundles
+    /// stay allocated until the client teardown, so a freed CBS client is
+    /// never reused and the pointer never aliases a live one.
+    authorized_cbs: ?*cbs.CbsClient = null,
     /// True when the attach asked for the last-enqueued runtime metrics.
     track_last_enqueued: bool,
 
@@ -469,6 +477,7 @@ pub const PartitionReceiver = struct {
             .source = source,
             .audience = audience,
             .shim = shim,
+            .authorized_cbs = intern.cbs_client,
             .track_last_enqueued = options.track_last_enqueued,
             .closed = .init(false),
             .options = options,
@@ -736,16 +745,22 @@ pub const PartitionReceiver = struct {
 
         // The connection level of the recovery: a dead bundle re-dials
         // here, so the re-attach lands on a fresh session.
-        const redialed = try self.client.ensureLive();
+        _ = try self.client.ensureLive();
         const fresh = self.client.internals();
         if (fresh.closed) return error.ClientClosed;
 
-        // The re-dial replaced the CBS client, and its registry is empty:
-        // the audience is re-authorized before the attach. The shim frees
-        // nothing, so the re-authorization cannot free the credential
-        // state of the receiver.
-        if (redialed) {
+        // A re-dial replaces the CBS client, and the fresh registry holds
+        // no token: the audience is re-authorized before the attach (the
+        // CBS re-authorization of the reconnect_connection row of owner
+        // decision D28). The check compares the CBS client the audience
+        // was last authorized against, so a re-dial that another path
+        // triggered also re-authorizes, and a failed authorization
+        // retries on the next re-attach. The shim frees nothing, so the
+        // re-authorization cannot free the credential state of the
+        // receiver.
+        if (self.authorized_cbs != fresh.cbs_client) {
             try fresh.cbs_client.authorize(self.audience, self.shim.value(), null);
+            self.authorized_cbs = fresh.cbs_client;
         }
 
         // The source filter is rewritten from the cursor on every attach,
@@ -981,7 +996,6 @@ fn attachProperties(
 
 const testing = std.testing;
 
-const cbs = @import("auth/cbs.zig");
 const management = @import("management.zig");
 const Writer = std.Io.Writer;
 
