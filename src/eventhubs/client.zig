@@ -29,6 +29,22 @@
 //! - Dropping the client, which is `deinit` here, does not close the
 //!   connection: `deinit` frees the resources without the close handshake.
 //!
+//! # The connection recovery
+//!
+//! Design.md step 20 applies the recovery layer at three levels:
+//! transport+connection, session, and link. The producer and receiver
+//! paths carry the link level (steps 18 and 19); this facade carries the
+//! connection level. A connection failure deadens the bundle: the
+//! connection and the session carry a sticky failure, and every handle
+//! below them is dead with it. The next operation re-dials:
+//! `ensureLive` detects the dead bundle and recreates the transport, the
+//! connection, the session, the CBS client, and the management client as
+//! one unit, which is the reconnect_connection row of the invalidation
+//! matrix of owner decision D28. The producer and receiver caches drop on
+//! their own: their next operation attaches through the fresh handles,
+//! and the receiver paths re-authorize their CBS audiences, because the
+//! fresh CBS client holds an empty registry.
+//!
 //! # The secrets
 //!
 //! The client never prints a connection string, a token, or a shared access
@@ -44,6 +60,7 @@ const credential_mod = @import("auth/credential.zig");
 const cbs = @import("auth/cbs.zig");
 const sas = @import("auth/sas.zig");
 const management = @import("management.zig");
+const recoverable = @import("recoverable.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -174,19 +191,13 @@ pub const Client = struct {
     gpa: Allocator,
     io: Io,
 
-    /// The transport of the connection. The client owns it and `close` and
-    /// `deinit` close it. It is null only when a test built the client over
-    /// an injected stream, which the test then owns.
-    transport: ?*amqp.transport.Transport,
-    connection: *amqp.connection.Connection,
-    /// The queue storage of the session. The session borrows the queue, so
-    /// the storage outlives the session.
-    storage: amqp.session.Storage,
-    session: *amqp.session.Session,
-    /// The CBS authorization client. The link layers of the later steps
-    /// authorize their audiences through it.
-    cbs_client: *cbs.CbsClient,
-    management_client: *management.ManagementClient,
+    /// The connection bundle: the transport, the connection, the session
+    /// storage, the session, the CBS client, and the management client.
+    /// The bundle is heap memory that never moves while the session lives:
+    /// the session borrows the queue of the storage inside it. The bundle
+    /// is the granularity of the connection-level recovery: `ensureLive`
+    /// recreates it as one unit on a connection re-dial.
+    bundle: *Bundle,
 
     /// The fully qualified namespace. The client owns the copy.
     fqdn: []const u8,
@@ -196,6 +207,19 @@ pub const Client = struct {
     /// teardown. The management client borrows the same object, so the
     /// management client dies first.
     credential: Credential,
+
+    /// The service port and the TLS flag of the endpoint: the re-dial
+    /// reconnects with the target the client opened with.
+    port: u16,
+    tls: bool,
+
+    /// The bundle seam of a re-dial, for the tests. Null dials the
+    /// endpoint with the production path.
+    bundle_source: ?BundleSource = null,
+
+    /// The mutex that serializes the re-dial: two tasks that find the
+    /// bundle dead re-dial once, and a close cannot race a re-dial.
+    redial_mutex: Io.Mutex = .init,
 
     /// The sticky closed flag of owner decision D26: `close` sets it before
     /// the teardown and never clears it.
@@ -283,7 +307,12 @@ pub const Client = struct {
         diag: ?*errors.Diagnostic,
     ) anyerror!models.EventHubProperties {
         if (self.closed) return error.ClientClosed;
-        return self.management_client.getEventHubProperties(diag);
+        // The connection level of the recovery of design.md step 20: a
+        // connection failure deadens the bundle, and the next facade
+        // operation re-dials before it reads. The re-dial error surfaces
+        // when the endpoint is down; the read runs on a live bundle.
+        _ = try self.ensureLive();
+        return self.bundle.management_client.getEventHubProperties(diag);
     }
 
     /// Fetch the properties of one partition of the event hub. The call
@@ -294,7 +323,90 @@ pub const Client = struct {
         diag: ?*errors.Diagnostic,
     ) anyerror!models.PartitionProperties {
         if (self.closed) return error.ClientClosed;
-        return self.management_client.getPartitionProperties(partition_id, diag);
+        _ = try self.ensureLive();
+        return self.bundle.management_client.getPartitionProperties(partition_id, diag);
+    }
+
+    /// Ensure the connection bundle is live: the connection-level half of
+    /// the recovery of design.md step 20.
+    ///
+    /// A connection failure deadens the bundle: the connection and the
+    /// session carry a sticky failure, and every handle below them is dead
+    /// with it. The call detects the dead bundle and re-dials: the
+    /// transport, the connection, the session storage, the session, the
+    /// CBS client, and the management client are recreated as one unit,
+    /// which is the reconnect_connection row of the invalidation matrix of
+    /// owner decision D28. While the bundle is live the call is a no-op.
+    ///
+    /// The call returns true when a re-dial ran, so a caller that holds
+    /// per-connection state knows to rebuild it: the receiver paths
+    /// re-authorize their CBS audience, because the fresh CBS client holds
+    /// an empty registry.
+    ///
+    /// A closed client refuses the call (owner decision D26): an explicit
+    /// close ends all recovery. The re-dial serializes on the client
+    /// mutex, and a re-dial that fails surfaces its error: the client
+    /// keeps its previous (dead) bundle, and the next operation tries
+    /// again.
+    pub fn ensureLive(self: *Client) EnsureError!bool {
+        self.redial_mutex.lockUncancelable(self.io);
+        defer self.redial_mutex.unlock(self.io);
+
+        if (self.closed) return error.ClientClosed;
+        if (!self.bundleDead()) return false;
+
+        try self.redialLocked();
+        return true;
+    }
+
+    /// True when the connection or the session under the bundle has ended.
+    /// The failure of both layers is sticky, so the check reads the first
+    /// reason either layer recorded.
+    fn bundleDead(self: *Client) bool {
+        return self.bundle.connection.failure() != null or
+            self.bundle.session.failure() != null;
+    }
+
+    /// Re-dial under the client mutex: build the fresh bundle before the
+    /// dead one dies, so a failed re-dial leaves the client in its
+    /// previous state instead of a dangling handle.
+    fn redialLocked(self: *Client) EnsureError!void {
+        // The reconnect_connection row of the invalidation matrix of
+        // owner decision D28 drives the re-dial: it clears the CBS tokens,
+        // the sessions, the senders, the receivers, and the management
+        // client, so the facade recreates the transport, the connection,
+        // the session, the CBS client, and the management client as one
+        // unit. The assert pins the code to the matrix: if the row ever
+        // changes, the re-dial has to change with it. The producer and
+        // receiver caches drop on their own: their next operation attaches
+        // through the fresh handles of this client, and a re-dial
+        // re-authorizes the CBS audiences of the links that rebuild
+        // themselves.
+        const row = recoverable.Invalidation.forAction(.reconnect_connection) orelse unreachable;
+        std.debug.assert(row.clears_cbs_tokens and
+            row.clears_sessions and
+            row.clears_senders and
+            row.clears_receivers and
+            row.clears_mgmt_client);
+
+        const fresh = if (self.bundle_source) |source|
+            try source.call(source.ctx, self.gpa, self.io)
+        else blk: {
+            break :blk try buildBundle(self.gpa, self.io, .{
+                .fqdn = self.fqdn,
+                .port = self.port,
+                .tls = self.tls,
+                .event_hub = self.event_hub,
+                .credential = self.credential,
+            });
+        };
+
+        const old = self.bundle;
+        self.bundle = fresh;
+        // The dead bundle dies without the handshakes: the connection is
+        // gone, and a handshake cannot run on it.
+        old.deinit(self.gpa, false);
+        self.gpa.destroy(old);
     }
 
     /// Close the client politely and free every resource it owns.
@@ -335,22 +447,16 @@ pub const Client = struct {
     /// storage, and the transport. The `graceful` flag runs the end and
     /// close handshakes before the local frees.
     fn release(self: *Client, graceful: bool) void {
-        // The links of the CBS and management clients are rpc link pairs:
-        // they must deinit before the session ends.
-        self.management_client.deinit();
-        self.cbs_client.deinit();
+        // The re-dial mutex serializes the teardown against a re-dial: the
+        // close sets the sticky flag before it, so a re-dial that starts
+        // after it refuses, and a re-dial already running finishes before
+        // the teardown starts.
+        self.redial_mutex.lockUncancelable(self.io);
+        defer self.redial_mutex.unlock(self.io);
 
-        if (graceful) {
-            // The handshakes are best effort: the remote peer may be gone,
-            // and the local teardown below frees the resources either way.
-            self.session.end(null) catch {};
-            self.connection.close(null) catch {};
-        }
-
-        self.session.deinit();
-        self.connection.deinit();
-        self.storage.deinit(self.gpa);
-        if (self.transport) |transport| transport.close();
+        self.closed = true;
+        self.bundle.deinit(self.gpa, graceful);
+        self.gpa.destroy(self.bundle);
 
         self.gpa.free(self.fqdn);
         self.gpa.free(self.event_hub);
@@ -363,8 +469,8 @@ pub const Client = struct {
         return .{
             .gpa = self.gpa,
             .io = self.io,
-            .session = self.session,
-            .cbs_client = self.cbs_client,
+            .session = self.bundle.session,
+            .cbs_client = self.bundle.cbs_client,
             .fqdn = self.fqdn,
             .event_hub = self.event_hub,
             .credential = self.credential,
@@ -406,6 +512,79 @@ const Target = struct {
     credential: Credential,
 };
 
+// -------------------------------------------------------------------------
+// The connection bundle and the re-dial
+// -------------------------------------------------------------------------
+
+/// The errors of one bundle build: the dial, the connection open, the
+/// session begin, and the allocations of the recreation.
+pub const BuildError = amqp.transport.ConnectError ||
+    amqp.connection.OpenError ||
+    amqp.session.BeginError ||
+    Allocator.Error;
+
+/// The errors of `ensureLive`: the build errors, plus the closed client of
+/// owner decision D26.
+pub const EnsureError = error{ClientClosed} || BuildError;
+
+/// The connection bundle of the facade: the transport, the connection, the
+/// session storage, the session, the CBS client, and the management client,
+/// owned and rebuilt as one unit.
+///
+/// The bundle is the granularity of the connection-level recovery of
+/// design.md step 20: the reconnect_connection row of the invalidation
+/// matrix of owner decision D28 invalidates all six resources, so the
+/// facade recreates all six on a connection re-dial. The storage sits
+/// inside the bundle: the session borrows the queue, and the bundle is
+/// heap memory that never moves while the session lives.
+pub const Bundle = struct {
+    /// The transport of the connection. Null when the bundle was built
+    /// over an injected stream, which the caller owns and closes.
+    transport: ?*amqp.transport.Transport,
+    connection: *amqp.connection.Connection,
+    /// The queue storage of the session. The session borrows the queue,
+    /// so the storage outlives the session.
+    storage: amqp.session.Storage,
+    session: *amqp.session.Session,
+    /// The CBS authorization client. The producer and receiver paths
+    /// authorize their audiences through it.
+    cbs_client: *cbs.CbsClient,
+    management_client: *management.ManagementClient,
+
+    /// Free the bundle: the management and CBS clients die first, because
+    /// their rpc link pairs must deinit before the session ends, then the
+    /// session, the connection, the storage, and the transport. The
+    /// `graceful` flag runs the end and close handshakes before the local
+    /// frees; a re-dial passes false, because the connection is already
+    /// dead and the handshakes cannot run.
+    fn deinit(self: *Bundle, gpa: Allocator, graceful: bool) void {
+        self.management_client.deinit();
+        self.cbs_client.deinit();
+
+        if (graceful) {
+            // The handshakes are best effort: the remote peer may be gone,
+            // and the local teardown below frees the resources either way.
+            self.session.end(null) catch {};
+            self.connection.close(null) catch {};
+        }
+
+        self.session.deinit();
+        self.connection.deinit();
+        self.storage.deinit(gpa);
+        if (self.transport) |transport| transport.close();
+    }
+};
+
+/// The seam that rebuilds the connection bundle of a re-dial, for the
+/// tests. Production rebuilds the bundle with the dial of the endpoint;
+/// a test installs a seam that builds the bundle over an injected wire.
+/// The seam returns the fresh bundle, which the facade swaps in before the
+/// dead bundle dies.
+pub const BundleSource = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, gpa: Allocator, io: Io) BuildError!*Bundle,
+};
+
 /// Connect, open, begin, and build. Every failure path frees the pieces it
 /// already built; on success the client owns all of them, including the
 /// credential.
@@ -419,9 +598,50 @@ fn openClient(gpa: Allocator, io: Io, target: Target) InitError!*Client {
     const event_hub = try gpa.dupe(u8, target.event_hub);
     errdefer gpa.free(event_hub);
 
-    var open = try openArgs(gpa, target.fqdn);
-    defer open.deinit();
+    // The bundle build runs before the client exists: a failed build
+    // leaves no client behind, and the endpoint copies free on the failure
+    // path below.
+    const bundle = buildBundle(gpa, io, .{
+        .fqdn = fqdn,
+        .port = target.port,
+        .tls = target.tls,
+        .event_hub = event_hub,
+        .credential = target.credential,
+    }) catch |err| {
+        gpa.free(fqdn);
+        gpa.free(event_hub);
+        return err;
+    };
+    // The failure paths below free what the client would own; on success
+    // the client owns the copies and frees them in its teardown.
+    errdefer bundle.deinit(gpa, false);
+    errdefer gpa.free(event_hub);
+    errdefer gpa.free(fqdn);
 
+    const self = try gpa.create(Client);
+    errdefer gpa.destroy(self);
+    self.* = .{
+        .gpa = gpa,
+        .io = io,
+        .bundle = bundle,
+        .fqdn = fqdn,
+        .event_hub = event_hub,
+        .credential = target.credential,
+        .port = target.port,
+        .tls = target.tls,
+    };
+    return self;
+}
+
+/// Connect, open, begin, and build one connection bundle. Every failure
+/// path frees the pieces it already built; on success the caller owns the
+/// bundle, the storage inside it, and the pieces the management client
+/// borrows.
+fn buildBundle(
+    gpa: Allocator,
+    io: Io,
+    target: Target,
+) BuildError!*Bundle {
     const transport = try amqp.transport.Transport.connect(
         gpa,
         io,
@@ -434,6 +654,9 @@ fn openClient(gpa: Allocator, io: Io, target: Target) InitError!*Client {
     );
     errdefer transport.close();
 
+    var open = try openArgs(gpa, target.fqdn);
+    errdefer open.deinit();
+
     const connection = try amqp.connection.Connection.open(
         gpa,
         io,
@@ -442,52 +665,45 @@ fn openClient(gpa: Allocator, io: Io, target: Target) InitError!*Client {
     );
     errdefer connection.deinit();
 
-    // The client is heap memory that the session borrows: the queue storage
+    // The bundle is heap memory that the session borrows: the queue storage
     // sits inside it, and the session holds a pointer to that queue, so the
     // storage must be filled before `Session.begin` and must never move.
-    const self = try gpa.create(Client);
-    errdefer gpa.destroy(self);
-    self.* = .{
-        .gpa = gpa,
-        .io = io,
+    const bundle = try gpa.create(Bundle);
+    errdefer gpa.destroy(bundle);
+    bundle.* = .{
         .transport = transport,
         .connection = connection,
         .storage = undefined,
         .session = undefined,
         .cbs_client = undefined,
         .management_client = undefined,
-        .fqdn = fqdn,
-        .event_hub = event_hub,
-        .credential = target.credential,
     };
 
-    self.storage = try amqp.session.Storage.init(gpa, amqp.session.default_incoming_window);
-    errdefer self.storage.deinit(gpa);
+    bundle.storage = try amqp.session.Storage.init(gpa, amqp.session.default_incoming_window);
+    errdefer bundle.storage.deinit(gpa);
 
-    self.session = try amqp.session.Session.begin(connection, &self.storage, .{});
-    errdefer self.session.deinit();
+    bundle.session = try amqp.session.Session.begin(connection, &bundle.storage, .{});
+    errdefer bundle.session.deinit();
 
-    const cbs_transport = try cbs.RpcTransport.init(self.session, gpa);
-    const cbs_client = cbs.CbsClient.init(gpa, io, cbs_transport.transport()) catch |err| {
+    const cbs_transport = try cbs.RpcTransport.init(bundle.session, gpa);
+    bundle.cbs_client = cbs.CbsClient.init(gpa, io, cbs_transport.transport()) catch |err| {
         cbs_transport.deinit();
         return err;
     };
-    errdefer cbs_client.deinit();
+    errdefer bundle.cbs_client.deinit();
 
-    const mgmt_transport = try management.RpcTransport.init(self.session, gpa);
-    const mgmt_client = try management.ManagementClient.init(
+    const mgmt_transport = try management.RpcTransport.init(bundle.session, gpa);
+    bundle.management_client = try management.ManagementClient.init(
         gpa,
         io,
         mgmt_transport.transport(),
         target.credential,
-        fqdn,
-        event_hub,
+        target.fqdn,
+        target.event_hub,
     );
-    errdefer mgmt_client.deinit();
+    errdefer bundle.management_client.deinit();
 
-    self.cbs_client = cbs_client;
-    self.management_client = mgmt_client;
-    return self;
+    return bundle;
 }
 
 // -------------------------------------------------------------------------
@@ -874,34 +1090,42 @@ const Fixture = struct {
         const event_hub = try gpa.dupe(u8, test_hub);
         errdefer gpa.free(event_hub);
 
-        // The client is heap memory that the session borrows: the queue
+        // The bundle is heap memory that the session borrows: the queue
         // storage sits inside it, and the session holds a pointer to that
         // queue, so the storage is filled before `Session.begin` and never
         // moves after.
-        const client = try gpa.create(Client);
-        errdefer gpa.destroy(client);
-        client.* = .{
-            .gpa = gpa,
-            .io = io,
+        const bundle = try gpa.create(Bundle);
+        errdefer gpa.destroy(bundle);
+        bundle.* = .{
             .transport = null,
             .connection = connection,
             .storage = undefined,
             .session = undefined,
             .cbs_client = cbs_client,
             .management_client = mgmt_client,
+        };
+
+        const client = try gpa.create(Client);
+        errdefer gpa.destroy(client);
+        client.* = .{
+            .gpa = gpa,
+            .io = io,
+            .bundle = bundle,
             .fqdn = fqdn,
             .event_hub = event_hub,
             .credential = FakeCredential.credential(),
+            .port = default_port,
+            .tls = true,
         };
 
-        client.storage = try amqp.session.Storage.init(gpa, 10);
-        errdefer client.storage.deinit(gpa);
+        bundle.storage = try amqp.session.Storage.init(gpa, 10);
+        errdefer bundle.storage.deinit(gpa);
 
-        client.session = try amqp.session.Session.begin(connection, &client.storage, .{
+        bundle.session = try amqp.session.Session.begin(connection, &bundle.storage, .{
             .incoming_window = 10,
             .end_timeout = short_timeout,
         });
-        errdefer client.session.deinit();
+        errdefer bundle.session.deinit();
 
         self.client = client;
     }

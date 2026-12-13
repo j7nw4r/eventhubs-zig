@@ -603,12 +603,13 @@ pub const ProducerClient = struct {
     }
 
     /// Recovers the send path after a link level failure: the failed
-    /// sender dies, its map entry drops, and a fresh sender attaches
-    /// through the normal path, which re-authorizes the audience over CBS
-    /// before the attach. The invalidation matrix of owner decision D28
-    /// clears the sender and session caches on every reconnect action;
-    /// the producer cache is this map entry, and the CBS re-authorization
-    /// covers the connection level clear. Returns the fresh sender.
+    /// sender dies, its map entry drops, the client ensures the
+    /// connection, and a fresh sender attaches through the normal path,
+    /// which re-authorizes the audience over CBS before the attach. The
+    /// invalidation matrix of owner decision D28 clears the sender and
+    /// session caches on every reconnect action; the producer cache is
+    /// this map entry, and the CBS re-authorization covers the connection
+    /// level clear. Returns the fresh sender.
     fn recoverSender(self: *ProducerClient, failed: *amqp.Sender) anyerror!*amqp.Sender {
         // Find the path the failed sender belongs to. The map key is the
         // path the sender carries.
@@ -624,13 +625,31 @@ pub const ProducerClient = struct {
         }
         if (!found) return failed; // The sender is not in the map: nothing to recover.
 
+        // The entry owns the path copy it carries, and the removal frees
+        // it: the recovery takes its own copy of the path first, so the
+        // re-attach does not read a freed key.
+        const path_copy = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(path_copy);
+
         // The link is dead: the detach is best effort, and the entry dies
-        // with it. The audience stays authorized: the CBS token outlives
-        // the link, and the fresh attach re-authorizes it anyway.
+        // with it. The local free runs while the session is still alive:
+        // the link gives its handle back to the session, so it cannot
+        // outlive the session. The audience stays authorized: the CBS
+        // token outlives the link, and the fresh attach re-authorizes it
+        // anyway.
         failed.detach(.{}) catch {};
         failed.deinit();
-        _ = self.senders.remove(path);
-        return self.senderFor(path);
+        if (self.senders.fetchRemove(path)) |removed| self.gpa.free(removed.key);
+
+        // The connection level of the recovery of design.md step 20: a
+        // connection failure deadens the session this sender lived on,
+        // and the client re-dials before the re-attach, so the fresh
+        // sender attaches on a live session.
+        _ = try self.client.ensureLive();
+
+        const fresh = try self.senderFor(path_copy);
+        self.gpa.free(path_copy);
+        return fresh;
     }
 
     /// Runs one encoded send inside the standard retry loop.
