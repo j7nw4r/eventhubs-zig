@@ -2167,6 +2167,12 @@ test "a delivery past the maximum message size ends the link" {
         rcv.failure().?.condition.?,
     );
 
+    // The router task ends the link and writes the detach frame after it has
+    // woken the wait above, so the frame can still be in flight when the wait
+    // returns. The count reaches five only with the detach: open, begin,
+    // attach, flow, and detach.
+    try waitForFrames(io, &fixture.peer, 5);
+
     var frames: SentFrames = try .parse(gpa, fixture.peer.sent());
     defer frames.deinit();
     const attach = frames.find(.attach).?.body.?.attach;
@@ -2254,11 +2260,16 @@ test "a first transfer without a delivery id ends the link" {
     try appendFrame(&sink, 0, remoteAttach(.{}), "");
     // Section 2.7.5: "The delivery-id MUST be supplied on the first transfer
     // of a multi-transfer delivery."
+    const transfer_at = sink.written().len;
     try appendFrame(&sink, 0, remoteTransfer(.{ .delivery_tag = "a-tag" }), encoded);
 
     var gates = [_]Gate{
         .{ .at = begin_at, .after_frames = 2 },
         .{ .at = attach_at, .after_frames = 3 },
+        // The initial flow frame is the fourth frame of this endpoint. The
+        // gate holds the transfer back until the attach handshake has run to
+        // its end, or the link can end before `Receiver.attach` returns.
+        .{ .at = transfer_at, .after_frames = 4 },
     };
     var fixture: Fixture = undefined;
     try fixture.start(gpa, io, sink.written(), &gates);
@@ -2278,7 +2289,11 @@ test "a first transfer without a delivery id ends the link" {
         rcv.failure().?.condition.?,
     );
 
-    // Section 2.6.5 asks for the reason on the wire, and not for silence.
+    // Section 2.6.5 asks for the reason on the wire, and not for silence. The
+    // router task writes the detach frame after it has woken the wait above,
+    // so the wait below lets the frame reach the wire first. The count reaches
+    // five only with the detach: open, begin, attach, flow, and detach.
+    try waitForFrames(io, &fixture.peer, 5);
     var frames: SentFrames = try .parse(gpa, fixture.peer.sent());
     defer frames.deinit();
     const detach = frames.find(.detach).?.body.?.detach;
@@ -2337,6 +2352,12 @@ test "a continuation transfer that names another delivery id ends the link" {
         session_mod.condition.not_allowed,
         rcv.failure().?.condition.?,
     );
+
+    // The router task ends the link and writes the detach frame after it has
+    // woken the wait above, so the frame can still be in flight when the wait
+    // returns. The count reaches five only with the detach: open, begin,
+    // attach, flow, and detach.
+    try waitForFrames(io, &fixture.peer, 5);
 
     var frames: SentFrames = try .parse(gpa, fixture.peer.sent());
     defer frames.deinit();

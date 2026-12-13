@@ -116,7 +116,7 @@ pub const FrameCounter = struct {
     interface: Writer,
     io: Io,
     inner: *Writer,
-    /// The number of frames that this writer saw.
+    /// The number of frames that this writer flushed into the sink.
     frames: std.atomic.Value(u32),
     gates: []Gate,
 
@@ -145,14 +145,19 @@ pub const FrameCounter = struct {
         const self: *FrameCounter = @alignCast(@fieldParentPtr("interface", w));
         const bytes = w.buffered();
         if (bytes.len != 0) {
-            const count = self.frames.fetchAdd(1, .monotonic) + 1;
             try self.inner.writeAll(bytes);
             _ = w.consumeAll();
+        }
+        try self.inner.flush();
+        if (bytes.len != 0) {
+            // Publish the count after the sink holds the frame, so a task
+            // that waits for the count and then reads the sink sees the
+            // frame. The release pairs with the acquire of `Peer.frames`.
+            const count = self.frames.fetchAdd(1, .release) + 1;
             for (self.gates) |*gate| {
                 if (gate.after_frames == count) gate.event.set(self.io);
             }
         }
-        try self.inner.flush();
     }
 };
 
@@ -198,8 +203,12 @@ pub const Peer = struct {
     }
 
     /// Returns the number of frames that the code under test wrote.
+    ///
+    /// The load is acquire: a count that the call returns means that every
+    /// frame up to that count has reached the sink of `sent`, so a test can
+    /// wait for a count and then read the frames.
     pub fn frames(self: *Peer) u32 {
-        return self.counter.frames.load(.monotonic);
+        return self.counter.frames.load(.acquire);
     }
 };
 
