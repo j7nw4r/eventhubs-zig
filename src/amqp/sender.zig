@@ -1339,11 +1339,15 @@ const SendTask = struct {
     err: ?anyerror = null,
     /// True after the call returned.
     done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets when it enters the call, so that a test can
+    /// tell a task that started and waits from a task that has not run yet.
+    entered: Io.Event = .unset,
     /// The event that `run` sets after the call returned, so that a test can
     /// wait for the call with a named bound.
     done_event: Io.Event = .unset,
 
     fn run(self: *SendTask) void {
+        self.entered.set(self.sender.io);
         if (self.sender.send(self.payload, self.options)) |result| {
             self.result = result;
         } else |err| {
@@ -1464,6 +1468,53 @@ const CancelTask = struct {
 
     fn run(self: *CancelTask) void {
         self.group.cancel(self.io);
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Runs `Sender.attach` in its own task, so that a test can bound the call
+/// with a named assertion in place of the watchdog.
+const AttachTask = struct {
+    session: *Session,
+    options: Options,
+    io: Io,
+    /// The sender of the call, or null when the call failed.
+    result: ?*Sender = null,
+    /// The error of the call, or null when the call returned a sender.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *AttachTask) void {
+        if (Sender.attach(self.session, self.options)) |snd| {
+            self.result = snd;
+        } else |err| {
+            self.err = err;
+        }
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Runs `Sender.detach` in its own task, for the reason at `AttachTask`.
+const DetachTask = struct {
+    sender: *Sender,
+    options: link_mod.DetachOptions,
+    io: Io,
+    /// The error of the call, or null when the call returned.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *DetachTask) void {
+        self.sender.detach(self.options) catch |err| {
+            self.err = err;
+        };
         self.done.store(true, .release);
         self.done_event.set(self.io);
     }
@@ -1674,11 +1725,31 @@ test "attach reports a timeout when the peer never answers" {
     const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
     defer session.deinit();
 
-    try testing.expectError(error.Timeout, Sender.attach(session, .{ .link = .{
-        .name = "link-one",
-        .address = "the-node",
-        .attach_timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
-    } }));
+    var task: AttachTask = .{
+        .session = session,
+        .io = io,
+        .options = .{ .link = .{
+            .name = "link-one",
+            .address = "the-node",
+            .attach_timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
+        } },
+    };
+    var future = try io.concurrent(AttachTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    // A mutation that made the handshake succeed must not leak the sender.
+    if (task.result) |snd| snd.deinit();
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 }
 
 test "attach refuses a remote that answers with rcv-settle-mode second" {
@@ -1846,15 +1917,31 @@ test "send waits without credit and proceeds when a flow grants it" {
     defer task.deinit();
     var future = try io.concurrent(SendTask.run, .{&task});
 
-    // The call has no credit, so it must write no transfer frame. The wait is
-    // long enough that a send which ignores the credit reaches the wire.
-    try io.sleep(.fromMilliseconds(50), .awake);
-    try testing.expect(!task.done.load(.acquire));
-    try testing.expectEqual(@as(u32, 3), peer.frames());
+    // The task signals that it entered the call, so the check below cannot
+    // pass against a task that has not run yet.
+    task.entered.wait(io) catch {};
+
+    // A send that ignores the credit reaches the wire at once: the transfer
+    // frame is the fourth frame, so the gate of the disposition opens, and
+    // the call ends before the credit arrives. The wait has a bound, so the
+    // broken send fails the assertion below in place of the watchdog, and
+    // the correct send never ends the call here, because the credit has not
+    // arrived.
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
+    while (!task.done.load(.acquire)) {
+        if (deadline.passed(io)) break;
+        task.done_event.waitTimeout(io, deadline.timeout()) catch {};
+    }
+    const ended_early = task.done.load(.acquire);
+    const frames_before = peer.frames();
 
     gates[2].event.set(io);
     future.await(io);
 
+    // The call had no credit, so it wrote no transfer frame before the grant,
+    // and it did not end before the grant.
+    try testing.expect(!ended_early);
+    try testing.expectEqual(@as(u32, 3), frames_before);
     try testing.expectEqual(@as(?anyerror, null), task.err);
     const result = task.result.?;
     try testing.expectEqual(@as(u32, 0), result.delivery_id);
@@ -1902,9 +1989,24 @@ test "send reports a timeout when no flow grants credit" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
     try testing.expectEqual(@as(u32, 3), peer.frames());
 }
 
@@ -2328,12 +2430,17 @@ test "a modified disposition carries its flags" {
 // The tests of the detach handshake
 // -------------------------------------------------------------------------
 
-/// Waits until the router task of a link reaches its terminal state. The
-/// watchdog bounds the wait.
-fn waitEnded(io: Io, snd: *Sender) !void {
-    while (snd.link.failure() == null) {
-        try io.sleep(.fromMilliseconds(1), .awake);
+/// Waits until the router task of a link reaches its terminal state, with a
+/// named bound in place of an unbounded loop. The wait ends on the event that
+/// `fail` sets, and the clock ends the whole wait, so a link that never ends
+/// fails the caller's assertion in place of the watchdog.
+fn waitEnded(io: Io, snd: *Sender, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (!snd.link.ended.isSet()) {
+        if (deadline.passed(io)) return false;
+        snd.link.ended.waitTimeout(io, deadline.timeout()) catch {};
     }
+    return true;
 }
 
 test "a remote detach with an error surfaces the condition and the description" {
@@ -2381,7 +2488,9 @@ test "a remote detach with an error surfaces the condition and the description" 
     } });
     defer snd.deinit();
 
-    try waitEnded(io, snd);
+    // The link must reach its terminal state within a named bound, so a link
+    // that never ends fails this assertion in place of the watchdog.
+    try testing.expect(waitEnded(io, snd, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
     const reason = snd.failure().?;
     try testing.expectEqual(link_mod.Error.LinkRemoteError, reason.err);
     try testing.expectEqualStrings("amqp:link:detach-forced", reason.condition.?);
@@ -2490,7 +2599,21 @@ test "detach reports a timeout when the peer sends no detach" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.detach(.{}));
+    var task: DetachTask = .{ .sender = snd, .options = .{}, .io = io };
+    var future = try io.concurrent(DetachTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
     try testing.expectEqual(link_mod.Error.LinkDetached, snd.failure().?.err);
 }
 
@@ -2956,9 +3079,24 @@ test "a disposition without a state and without settlement changes nothing" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 }
 
 test "a disposition without the mandatory role field changes nothing" {
@@ -3012,9 +3150,24 @@ test "a disposition without the mandatory role field changes nothing" {
 
     // A frame without the role field must not end the send, so the call ends
     // with the timeout and not with an outcome.
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 }
 
 test "a disposition whose last sits before its first matches nothing" {
@@ -3070,9 +3223,24 @@ test "a disposition whose last sits before its first matches nothing" {
 
     // The malformed range names the delivery of id zero only by accident of
     // the serial arithmetic, and it must not end the send.
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 }
 
 test "a remote detach wakes a send that waits for its disposition" {
@@ -3213,11 +3381,15 @@ test "the shared plumbing runs the attach handshake without a concrete link" {
     // The session binds the input handle from the attach frame, so the peer
     // sends one and then detaches without a second frame in between.
     try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    const detach_at = sink.written().len;
     try appendFrame(&sink, 0, .{ .detach = .{ .handle = 7, .closed = true } }, "");
 
     var gates = [_]Gate{
         .{ .at = begin_at, .after_frames = 2 },
         .{ .at = attach_at, .after_frames = 3 },
+        // The test opens this gate only after the handshake ended, so the
+        // detach cannot cross the wait below and end the link before it.
+        .{ .at = detach_at, .after_frames = Gate.manual },
     };
     var peer: Peer = .init(gpa, io, sink.written(), &gates);
     defer peer.deinit();
@@ -3252,6 +3424,17 @@ test "the shared plumbing runs the attach handshake without a concrete link" {
     // frame that follows it ends the link.
     try bare.awaitAttached(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(@as(?u32, 7), bare.remote.handle);
+
+    // The handshake ended, so the test releases the detach frame. The link
+    // must reach its terminal state, and the wait has a named bound in place
+    // of the watchdog.
+    gates[2].event.set(io);
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (!bare.ended.isSet()) {
+        if (deadline.passed(io)) break;
+        bare.ended.waitTimeout(io, deadline.timeout()) catch {};
+    }
+    try testing.expect(bare.ended.isSet());
 }
 
 test "a session that ends under the attach handshake ends the wait" {
@@ -3510,9 +3693,24 @@ test "a split delivery whose window stays shut ends with a timeout and ends the 
     // The timeout is short, so the test ends with a name and not with the
     // watchdog kill. The delivery stops part way, and the abort of section
     // 2.6.14 stops for the same reason: the window is shut.
-    try testing.expectError(error.Timeout, snd.send(&payload, .{
+    var task: SendTask = .{ .sender = snd, .payload = &payload, .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 
     // The remote peer holds an open delivery that no frame can close, so the
     // link refuses every later send. A link that stayed usable would start a
