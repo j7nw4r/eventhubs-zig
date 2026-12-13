@@ -58,12 +58,16 @@
 //! (`recoverable.zig`). A link level failure classifies through the
 //! recovery action taxonomy: a terminal failure surfaces without retry, and
 //! a reconnect action re-attaches the link with the source filter rewritten
-//! from the tracked cursor and resumes the drain. The episode rules of
-//! owner decision D18 apply: the delivery wait is excluded from the total
-//! elapsed budget, a failure after a ten second healthy wait resets the
-//! episode, and every receive call gets a fresh budget. The engine emits
-//! the structured lifecycle events of fold E8: one terminal event per
-//! give-up and one info event on a success after retries.
+//! from the tracked cursor and resumes the drain. A connection level
+//! failure deadens the session: the dead link dies first, the client
+//! re-dials (`Client.ensureLive`, the connection level of step 20), and the
+//! re-attach lands on the fresh session with its CBS audience
+//! re-authorized. The episode rules of owner decision D18 apply: the
+//! delivery wait is excluded from the total elapsed budget, a failure after
+//! a ten second healthy wait resets the episode, and every receive call
+//! gets a fresh budget. The engine emits the structured lifecycle events of
+//! fold E8: one terminal event per give-up and one info event on a success
+//! after retries.
 //!
 //! Events that the drain settled before a failure are lost with it: the
 //! link settles on receipt, and the delivery model is at-most-once per
@@ -107,6 +111,7 @@ const std = @import("std");
 const amqp = @import("amqp");
 const client_mod = @import("client.zig");
 const credential_mod = @import("auth/credential.zig");
+const cbs = @import("auth/cbs.zig");
 const errors = @import("errors.zig");
 const event_data = @import("event_data.zig");
 const recoverable = @import("recoverable.zig");
@@ -346,8 +351,12 @@ pub const PartitionReceiver = struct {
     io: Io,
     /// The client the receiver borrows: the session and the CBS client.
     client: *client_mod.Client,
-    /// The attached receiving link.
-    receiver: *amqp.Receiver,
+    /// The attached receiving link, or null when the link died and the
+    /// recovery re-attach has not landed yet: the dead link dies before
+    /// the client re-dials, so a failed re-attach leaves the receiver
+    /// without a link, and the next receive re-attaches through the
+    /// engine.
+    receiver: ?*amqp.Receiver,
     /// The link identifier, carried by the `com.microsoft:receiver-name`
     /// link property. The receiver owns the copy.
     identifier: []u8,
@@ -358,6 +367,13 @@ pub const PartitionReceiver = struct {
     audience: []u8,
     /// The credential shim the CBS authorization runs through.
     shim: *DelegatedCredential,
+    /// The CBS client the audience was last authorized against. A re-dial
+    /// replaces the CBS client, and the fresh registry holds no token, so
+    /// the re-attach re-authorizes whenever this pointer differs from the
+    /// live one. The comparison is a pointer value: the retired bundles
+    /// stay allocated until the client teardown, so a freed CBS client is
+    /// never reused and the pointer never aliases a live one.
+    authorized_cbs: ?*cbs.CbsClient = null,
     /// True when the attach asked for the last-enqueued runtime metrics.
     track_last_enqueued: bool,
 
@@ -461,6 +477,7 @@ pub const PartitionReceiver = struct {
             .source = source,
             .audience = audience,
             .shim = shim,
+            .authorized_cbs = intern.cbs_client,
             .track_last_enqueued = options.track_last_enqueued,
             .closed = .init(false),
             .options = options,
@@ -487,8 +504,9 @@ pub const PartitionReceiver = struct {
         // so no update races with this reset in the supported use.
         self.freePosition();
         // The detach ends the link: a pending receive wakes on the end and
-        // maps to `error.ReceiverClosed`. The handshake is best effort.
-        self.receiver.detach(.{ .closed = true }) catch {};
+        // maps to `error.ReceiverClosed`. The handshake is best effort. A
+        // receiver without a link (a failed re-attach) has nothing to end.
+        if (self.receiver) |receiver| receiver.detach(.{ .closed = true }) catch {};
     }
 
     /// Free the receiver and every resource it owns.
@@ -499,8 +517,13 @@ pub const PartitionReceiver = struct {
     /// detach runs on a handle the client owns. Call `close` first for an
     /// orderly end; `deinit` after `close` only frees the value.
     pub fn deinit(self: *PartitionReceiver) void {
-        self.receiver.detach(.{}) catch {};
-        self.receiver.deinit();
+        // A receiver without a link (a failed re-attach) frees nothing on
+        // the wire.
+        if (self.receiver) |receiver| {
+            receiver.detach(.{}) catch {};
+            receiver.deinit();
+            self.receiver = null;
+        }
 
         self.client.internals().cbs_client.deauthorize(self.audience);
         self.gpa.free(self.audience);
@@ -538,7 +561,17 @@ pub const PartitionReceiver = struct {
         if (max_count == 0) return .{ .gpa = self.gpa };
         if (self.closed.load(.acquire)) return error.ReceiverClosed;
         if (self.client.internals().closed) return error.ClientClosed;
-        if (self.receiver.failure() != null) return self.receiveFailed(diag);
+        // A link failure that arrived before the call surfaces at once
+        // when it is terminal: a stolen link is a displacement, and the
+        // receiver never re-attaches one. A connection level failure
+        // carries no condition and reconnects: it falls through to the
+        // recovery engine below, which re-dials through the client and
+        // re-attaches with the cursor.
+        if (self.receiver) |receiver| {
+            if (receiver.failure() != null and self.receiveAction() == .terminal) {
+                return self.receiveFailed(diag);
+            }
+        }
 
         // The drain runs inside the recovery engine of design.md step 20.
         // A link level failure classifies through the recovery action
@@ -642,7 +675,8 @@ pub const PartitionReceiver = struct {
     /// table. A failure without a condition is a communication problem.
     fn receiveFailed(self: *PartitionReceiver, diag: ?*errors.Diagnostic) ReceiveBatchError {
         if (self.closed.load(.acquire)) return error.ReceiverClosed;
-        const failure = self.receiver.failure() orelse return error.ServiceCommunicationProblem;
+        const receiver = self.receiver orelse return error.ServiceCommunicationProblem;
+        const failure = receiver.failure() orelse return error.ServiceCommunicationProblem;
         const symbol = failure.condition orelse return error.ServiceCommunicationProblem;
 
         const condition: amqp.performatives.ErrorCondition = .{
@@ -668,9 +702,11 @@ pub const PartitionReceiver = struct {
     /// failure and reconnects the link.
     fn receiveAction(self: *PartitionReceiver) errors.RecoveryAction {
         // An explicit close ends all recovery (owner decision D26): a
-        // closed receiver never re-attaches.
+        // closed receiver never re-attaches. A receiver without a link
+        // carries no failure to read: the engine re-attaches it.
         if (self.closed.load(.acquire)) return .terminal;
-        const failure = self.receiver.failure() orelse return .reconnect_link;
+        const receiver = self.receiver orelse return .reconnect_link;
+        const failure = receiver.failure() orelse return .reconnect_link;
         const symbol = failure.condition orelse return .reconnect_link;
         const cond = errors.conditionFromSymbol(symbol);
         if (cond == .link_stolen) return .terminal;
@@ -681,24 +717,58 @@ pub const PartitionReceiver = struct {
     /// source filter rewritten from the tracked cursor: the offset,
     /// exclusive, is preferred; the sequence number, exclusive, comes
     /// next; and when no event carried a position, the start position the
-    /// receiver was built with is retained. The dead link dies first, on a
-    /// best-effort basis. The CBS audience stays authorized for the life
-    /// of the receiver, so the re-attach does not re-authorize it.
+    /// receiver was built with is retained.
+    ///
+    /// The dead link dies first, while its session is still alive: the
+    /// local free of a link gives the handle back to the session, so the
+    /// link cannot outlive the session it was built on. The client then
+    /// ensures the connection, which is the connection level of the
+    /// recovery of design.md step 20: a connection failure deadens the
+    /// session this link lived on, and the client re-dials before the
+    /// re-attach. A re-dial replaces the CBS client, and its registry is
+    /// empty, so the audience is re-authorized before the attach (the CBS
+    /// re-authorization of the reconnect_connection row of owner decision
+    /// D28). A re-attach that fails leaves the receiver without a link:
+    /// the next receive re-attaches through the engine, and the teardown
+    /// path is safe.
     fn reattachForRecovery(self: *PartitionReceiver) anyerror!*amqp.Receiver {
         const intern = self.client.internals();
         if (intern.closed) return error.ClientClosed;
 
-        // The dead link: the detach is best effort. The local free waits
-        // for the fresh attach, so a re-attach that fails leaves the old
-        // value valid and the teardown path safe.
-        self.receiver.detach(.{}) catch {};
+        // The dead link dies before the client re-dials: the detach is
+        // best effort, and the local free runs on the live session.
+        if (self.receiver) |dead| {
+            dead.detach(.{}) catch {};
+            dead.deinit();
+            self.receiver = null;
+        }
+
+        // The connection level of the recovery: a dead bundle re-dials
+        // here, so the re-attach lands on a fresh session.
+        _ = try self.client.ensureLive();
+        const fresh = self.client.internals();
+        if (fresh.closed) return error.ClientClosed;
+
+        // A re-dial replaces the CBS client, and the fresh registry holds
+        // no token: the audience is re-authorized before the attach (the
+        // CBS re-authorization of the reconnect_connection row of owner
+        // decision D28). The check compares the CBS client the audience
+        // was last authorized against, so a re-dial that another path
+        // triggered also re-authorizes, and a failed authorization
+        // retries on the next re-attach. The shim frees nothing, so the
+        // re-authorization cannot free the credential state of the
+        // receiver.
+        if (self.authorized_cbs != fresh.cbs_client) {
+            try fresh.cbs_client.authorize(self.audience, self.shim.value(), null);
+            self.authorized_cbs = fresh.cbs_client;
+        }
 
         // The source filter is rewritten from the cursor on every attach,
         // so the resume position survives the recovery.
         const position = self.currentPosition() orelse self.initial_position;
         const filter = try filterExpression(self.gpa, position);
         const receiver = attachReceiver(.{
-            .session = intern.session,
+            .session = fresh.session,
             .source = self.source,
             .identifier = self.identifier,
             .filter_expression = filter,
@@ -709,8 +779,6 @@ pub const PartitionReceiver = struct {
         };
         self.gpa.free(filter);
 
-        const dead = self.receiver;
-        dead.deinit();
         self.receiver = receiver;
         return receiver;
     }
@@ -928,7 +996,6 @@ fn attachProperties(
 
 const testing = std.testing;
 
-const cbs = @import("auth/cbs.zig");
 const management = @import("management.zig");
 const Writer = std.Io.Writer;
 
@@ -1055,7 +1122,7 @@ test "the cursor prefers the offset, then the sequence number, and otherwise ret
         .gpa = testing.allocator,
         .io = testing.io,
         .client = undefined,
-        .receiver = undefined,
+        .receiver = null,
         .identifier = undefined,
         .source = undefined,
         .audience = undefined,
@@ -1398,34 +1465,42 @@ const Fixture = struct {
         const event_hub = try gpa.dupe(u8, test_hub);
         errdefer gpa.free(event_hub);
 
-        // The client is heap memory that the session borrows: the queue
+        // The bundle is heap memory that the session borrows: the queue
         // storage sits inside it, and the session holds a pointer to that
         // queue, so the storage is filled before `Session.begin` and never
         // moves after.
-        const client = try gpa.create(client_mod.Client);
-        errdefer gpa.destroy(client);
-        client.* = .{
-            .gpa = gpa,
-            .io = io,
+        const bundle = try gpa.create(client_mod.Bundle);
+        errdefer gpa.destroy(bundle);
+        bundle.* = .{
             .transport = null,
             .connection = connection,
             .storage = undefined,
             .session = undefined,
             .cbs_client = cbs_client,
             .management_client = mgmt_client,
+        };
+
+        const client = try gpa.create(client_mod.Client);
+        errdefer gpa.destroy(client);
+        client.* = .{
+            .gpa = gpa,
+            .io = io,
+            .bundle = bundle,
             .fqdn = fqdn,
             .event_hub = event_hub,
             .credential = FakeCredential.credential(),
+            .port = client_mod.default_port,
+            .tls = true,
         };
 
-        client.storage = try amqp.session.Storage.init(gpa, 10);
-        errdefer client.storage.deinit(gpa);
+        bundle.storage = try amqp.session.Storage.init(gpa, 10);
+        errdefer bundle.storage.deinit(gpa);
 
-        client.session = try amqp.session.Session.begin(connection, &client.storage, .{
+        bundle.session = try amqp.session.Session.begin(connection, &bundle.storage, .{
             .incoming_window = 10,
             .end_timeout = short_timeout,
         });
-        errdefer client.session.deinit();
+        errdefer bundle.session.deinit();
 
         self.client = client;
     }

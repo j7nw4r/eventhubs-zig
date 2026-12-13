@@ -133,4 +133,8 @@ test {
     _ = producer;
     _ = consumer;
     _ = recoverable;
+    // The wire-level recovery tests of design.md step 20 live in their own
+    // file; the import from a test block registers them without compiling
+    // the file into the library.
+    _ = @import("recovery_wire_test.zig");
 }

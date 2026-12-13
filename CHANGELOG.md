@@ -4,6 +4,24 @@ This package carries one version that covers both modules, `amqp` and
 `eventhubs`. A breaking change in either module bumps the major version of
 the package and of both modules.
 
+## [Unreleased]
+
+### eventhubs
+
+- Connection-level recovery completes the recovery layer of design.md
+  step 20 (issue #57, epic #40). `Client.ensureLive` detects the dead
+  connection bundle and re-dials it: the transport, the connection, the
+  session, the CBS client, and the management client are recreated as one
+  unit, the reconnect_connection row of the invalidation matrix of owner
+  decision D28. The facade operations re-dial lazily on the next call,
+  and the producer and receiver recovery paths re-dial before the
+  re-attach, with the CBS audience re-authorized on the fresh client. A
+  closed client refuses the re-dial (owner decision D26).
+- The wire-level recovery tests of step 20 cover the done-when scenarios
+  as scripted-peer tests: a connection drop mid-receive recovers and
+  resumes at the next offset, a link detach during send recovers and the
+  batch lands once, and a terminal detach surfaces without retry.
+
 ## 1.0.0 - 2026-12-09
 
 The first stable release. The API is stable from this release onward, under
