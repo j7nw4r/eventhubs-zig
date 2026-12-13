@@ -1037,14 +1037,25 @@ pub const Sender = struct {
     /// to each attached link and each link picks the ids that it owns.
     fn receiveDisposition(self: *Sender, performative: performatives.Disposition) void {
         // Section 2.7.6: the role names the endpoint that the frame reports
-        // on. A sender reads the frames of the receiver.
-        if (performative.role) |role| {
-            if (role != .receiver) return;
-        }
+        // on. A sender reads the frames of the receiver. The field is
+        // mandatory, so a frame without it is malformed, and a malformed
+        // frame reports nothing. It must not read as a report of the
+        // receiver.
+        const role = performative.role orelse return;
+        if (role != .receiver) return;
         const first = performative.first orelse return;
         // Section 2.7.6: `last` "is taken to be the same as first" when it is
         // absent.
         const last = performative.last orelse first;
+
+        // The ids of the set use RFC 1982 serial arithmetic, so the test reads
+        // the distance from `first` and a wrap costs nothing. A range whose
+        // `last` sits serially before its `first` is malformed, and its
+        // distance reads as a width of nearly the whole id space, which would
+        // match nearly every pending delivery. A malformed range matches
+        // nothing.
+        const width = last -% first;
+        if (width >= serial_negative) return;
 
         if (performative.state) |value| {
             // Section 3.4.1 of Part 3: `received` is a state and not an
@@ -1059,11 +1070,9 @@ pub const Sender = struct {
         self.deliveries_mutex.lockUncancelable(self.io);
         defer self.deliveries_mutex.unlock(self.io);
 
-        // The ids of the set use RFC 1982 serial arithmetic, so the test reads
-        // the distance from `first` and a wrap costs nothing. The table holds
-        // one entry for each delivery that waits, and a session carries few of
-        // them, so the walk is cheaper than a walk of the id range.
-        const width = last -% first;
+        // The table holds one entry for each delivery that waits, and a
+        // session carries few of them, so the walk is cheaper than a walk of
+        // the id range.
         var it = self.pending.iterator();
         while (it.next()) |entry| {
             const id = entry.key_ptr.*;
@@ -2330,6 +2339,120 @@ test "a disposition without a state and without settlement changes nothing" {
     } });
     defer snd.deinit();
 
+    try testing.expectError(error.Timeout, snd.send("a-message", .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
+    }));
+}
+
+test "a disposition without the mandatory role field changes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 1, 0), "");
+    const disposition_at = sink.written().len;
+    // Section 2.7.6 makes the role field mandatory. A frame without it is
+    // malformed, and a malformed frame reports nothing, so it must not read
+    // as a report of the receiver.
+    try appendFrame(&sink, 0, .{ .disposition = .{
+        .role = null,
+        .first = 0,
+        .settled = true,
+        .state = .{ .accepted = .{} },
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = disposition_at, .after_frames = 4 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // A frame without the role field must not end the send, so the call ends
+    // with the timeout and not with an outcome.
+    try testing.expectError(error.Timeout, snd.send("a-message", .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
+    }));
+}
+
+test "a disposition whose last sits before its first matches nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 1, 0), "");
+    const disposition_at = sink.written().len;
+    // The ids of the set use RFC 1982 serial arithmetic, so a range whose
+    // `last` sits serially before its `first` is malformed. Its distance
+    // reads as a width of nearly the whole id space, which matches nearly
+    // every pending delivery.
+    try appendFrame(&sink, 0, .{ .disposition = .{
+        .role = .receiver,
+        .first = 5,
+        .last = 4,
+        .settled = true,
+        .state = .{ .accepted = .{} },
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = disposition_at, .after_frames = 4 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The malformed range names the delivery of id zero only by accident of
+    // the serial arithmetic, and it must not end the send.
     try testing.expectError(error.Timeout, snd.send("a-message", .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
     }));
