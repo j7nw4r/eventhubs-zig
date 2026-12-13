@@ -39,14 +39,23 @@
 //!    forbids interleaved messages on one link, so one delivery holds this
 //!    lock across every transfer frame that it writes.
 //! 2. `deliveries_mutex` guards the table of deliveries that wait for a
-//!    disposition. A `send` holds it across the write of the first transfer
-//!    frame, because that write assigns the delivery id, and the disposition
-//!    of the remote peer must not arrive before the table holds the entry.
+//!    disposition. A `send` does not hold it across the write of the first
+//!    transfer frame, because that write assigns the delivery id and a slow
+//!    remote peer would stall the router task of the link for the whole
+//!    write. The write marks its window with `first_write`, and the router
+//!    task parks a disposition that arrives in the window and names no entry
+//!    of the table, so the entry that the write records takes the outcome
+//!    that the disposition reported.
 //! 3. `credit_mutex` guards the flow control state of section 2.6.7, and
 //!    `credit_ready` waits on it.
 //!
 //! The router task takes `deliveries_mutex` and `credit_mutex`. It never takes
 //! `send_mutex`, and it never takes a lock of the session, so no cycle exists.
+//!
+//! Section 2.5.6 makes the window of the remote peer flow control. A send that
+//! passes the window waits on `window_ready`, which the router task sets for
+//! every flow frame that reaches the link and for the end of the link, in the
+//! way that `credit_ready` waits for the credit of section 2.6.7.
 
 const std = @import("std");
 
@@ -76,6 +85,24 @@ pub const default_send_timeout: Io.Timeout =
 /// The largest delivery tag, in octets. Section 2.8.7: "A delivery-tag can be
 /// up to 32 octets of binary data."
 pub const max_delivery_tag_len: usize = 32;
+
+/// The number of dispositions that the router task parks for the entry that a
+/// first-frame write is about to record. `send_mutex` serializes the
+/// deliveries of one link, so one write is in flight at a time, and the queue
+/// holds the dispositions that arrive in the window of that write. A disposition
+/// that belongs to another link of the session can also arrive in the window,
+/// because section 2.7.6 gives the frame no handle, so the queue holds more
+/// than one frame. The oldest frame leaves the queue when a new one arrives
+/// and the queue is full.
+const parked_slots: usize = 4;
+
+/// The interval at which a send that waits for the window of the remote peer
+/// reads the window one time more. A flow frame that names no handle, and a
+/// flow frame that names another handle, update the window of section 2.5.6
+/// without reaching the queue of this link, so they set no event, and the
+/// chunk is what ends a wait that depends on such a frame.
+const window_poll_interval: Io.Timeout =
+    .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
 
 // -------------------------------------------------------------------------
 // The errors
@@ -235,11 +262,36 @@ pub const Sender = struct {
     deliveries_mutex: Io.Mutex,
     /// The deliveries that wait for a disposition, by delivery id.
     pending: std.AutoHashMapUnmanaged(u32, *Pending),
+    /// True while the first transfer frame of a delivery is on its way to the
+    /// socket, from the moment `sendFirst` marks it until the table holds the
+    /// entry. The router task reads it under `deliveries_mutex`, and a
+    /// disposition that arrives in the window and names no entry of the table
+    /// is parked for the entry that the write is about to record.
+    first_write: bool,
+    /// The dispositions that arrived while `first_write` was true and that
+    /// named no entry of the table. Each parked disposition owns its frame,
+    /// and `sendFirst` applies the ones that name the entry it records. The
+    /// caller of `parkFrame` holds `deliveries_mutex`.
+    parked: [parked_slots]?Frame,
+    /// The number of frames in `parked`.
+    parked_len: usize,
+
+    /// The event that the router task sets when a `flow` frame arrives, or
+    /// when the link ends. Section 2.5.6 makes the window of the remote peer
+    /// flow control, so a transfer that passes it waits on this event for a
+    /// flow frame that opens it, in the way that `credit_ready` waits for the
+    /// credit of section 2.6.7.
+    window_ready: Io.Event,
 
     /// The lock that guards the four fields below and `credit_ready`.
     credit_mutex: Io.Mutex,
     /// The condition that a `send` without credit waits on.
     credit_ready: Io.Condition,
+    /// The number of sends that wait for credit inside `reserveCredit`. A
+    /// send takes its unit of credit before it holds `send_mutex`, so more
+    /// than one send can wait at the same time. The counter marks the credit
+    /// wait, so a test can watch the path that a send without credit takes.
+    credit_waiters: std.atomic.Value(u32),
     /// The delivery count of section 2.6.7. It counts messages, not frames.
     delivery_count: u32,
     /// The credit of section 2.6.7. It is the number of messages that this
@@ -269,6 +321,19 @@ pub const Sender = struct {
     /// the name of the link becomes the `source.address`. The properties and
     /// the capabilities come from the caller, and this module adds none.
     ///
+    /// The call returns `error.LinkRemoteError` when the remote peer answers
+    /// with rcv-settle-mode second. Section 2.8.3 lets a receiver leave every
+    /// delivery unsettled until the sender settles it with a disposition, and
+    /// this module sends no disposition, so the delivery would stay in the
+    /// unsettled map of the remote peer forever. The module names
+    /// exactly-once settlement as a non-goal, and an answer that names second
+    /// fails the handshake instead.
+    ///
+    /// The call returns `error.LinkRefused` when the remote peer answers with
+    /// no target. Section 2.6.3 makes a null local terminus the answer of a
+    /// peer that refuses the link, and the target is the local terminus of
+    /// the remote receiver.
+    ///
     /// The call takes the allocator and the `Io` of the session, so that every
     /// layer shares both. The caller owns every slice of `options`, and the
     /// slices must live until this call returns.
@@ -296,8 +361,13 @@ pub const Sender = struct {
             .send_mutex = .init,
             .deliveries_mutex = .init,
             .pending = .empty,
+            .first_write = false,
+            .parked = .{null} ** parked_slots,
+            .parked_len = 0,
+            .window_ready = .unset,
             .credit_mutex = .init,
             .credit_ready = .init,
+            .credit_waiters = .init(0),
             // Section 2.6.7: "The link-credit and available variables are
             // initialized to zero. The drain flag is initialized to false."
             .delivery_count = options.initial_delivery_count,
@@ -342,7 +412,64 @@ pub const Sender = struct {
             .desired_capabilities = options.link.desired_capabilities,
             .properties = options.link.properties,
         });
-        try self.link.awaitAttached(options.link.attach_timeout);
+        self.link.awaitAttached(options.link.attach_timeout) catch |err| {
+            // Section 2.6.3 and 2.8.3: the detach of a refused link can cross
+            // the wait above, and the wait then ends with the reason of the
+            // detach instead of the classification of the answer. A clean
+            // detach of the remote peer keeps the classification of the answer
+            // it carries, and any other reason ends the handshake with itself.
+            if (err == error.LinkDetached) {
+                if (self.link.remote.rcv_settle_mode == .second) {
+                    return error.LinkRemoteError;
+                }
+                if (self.link.remote.target_absent) {
+                    return error.LinkRefused;
+                }
+            }
+            return err;
+        };
+
+        // Section 2.8.3: rcv-settle-mode second leaves a delivery unsettled
+        // until the sender settles it with a disposition. This module sends no
+        // disposition, so the delivery would stay in the unsettled map of the
+        // remote peer forever. The module names exactly-once settlement as a
+        // non-goal, and the answer that names second fails the handshake.
+        if (self.link.remote.rcv_settle_mode) |mode| {
+            if (mode == .second) {
+                self.link.fail(
+                    error.LinkRemoteError,
+                    session_mod.condition.not_allowed,
+                    "the attach frame of the remote peer named rcv-settle-mode second",
+                );
+                // The detach send takes the session lock and the write lock
+                // of the connection, and both are cancelation points. A cancel
+                // signal fires one time, so a swallow here would leave this
+                // task with no pending cancel, and its next wait would park.
+                self.link.detach(.{ .closed = true }, options.link.detach_timeout) catch |err| switch (err) {
+                    error.Canceled => self.io.recancel(),
+                    else => {},
+                };
+                return error.LinkRemoteError;
+            }
+        }
+
+        // Section 2.6.3: a peer that will not create a terminus answers with
+        // a null local terminus and then detaches. The local terminus of the
+        // remote receiver is the target, so a missing target refuses this
+        // link, and the handshake must not report success when that detach
+        // arrives after the wait above.
+        if (self.link.remote.target_absent) {
+            self.link.fail(
+                error.LinkRefused,
+                null,
+                "the attach frame of the remote peer carried no target",
+            );
+            self.link.detach(.{ .closed = true }, options.link.detach_timeout) catch |err| switch (err) {
+                error.Canceled => self.io.recancel(),
+                else => {},
+            };
+            return error.LinkRefused;
+        }
         return self;
     }
 
@@ -362,6 +489,10 @@ pub const Sender = struct {
         const gpa = self.gpa;
         self.link.deinit();
         self.pending.deinit(gpa);
+        // The router task is gone, so no task parks another frame.
+        for (self.parked) |slot| {
+            if (slot) |frame| frame.deinit();
+        }
         self.storage.deinit(gpa);
         gpa.destroy(self);
     }
@@ -449,7 +580,7 @@ pub const Sender = struct {
         try self.reserveCredit(deadline);
 
         var pending: Pending = .{};
-        const delivery_id = try self.transmit(payload, options.message_format, &pending);
+        const delivery_id = try self.transmit(payload, options.message_format, &pending, deadline);
         return self.awaitOutcome(delivery_id, &pending, deadline);
     }
 
@@ -483,6 +614,12 @@ pub const Sender = struct {
             if (timer == null and deadline.at != null) {
                 timer = try self.io.concurrent(wakeAtDeadline, .{ self, deadline });
             }
+            // The counter marks the credit wait, so a test can watch the path
+            // that a send without credit takes. The defer runs when the wait
+            // ends by wakeup or by error, and the loop runs it one time more
+            // before the next wait.
+            _ = self.credit_waiters.fetchAdd(1, .release);
+            defer _ = self.credit_waiters.fetchSub(1, .release);
             try self.credit_ready.wait(self.io, &self.credit_mutex);
         }
     }
@@ -509,11 +646,18 @@ pub const Sender = struct {
     ///
     /// Section 2.6.14: "messages transferred along a single link MUST NOT be
     /// interleaved", so the call holds `send_mutex` across every frame.
+    ///
+    /// Section 2.5.6 makes the window of the remote peer flow control, so a
+    /// transfer frame that passes the window waits for a flow frame that opens
+    /// it, in the way that `reserveCredit` waits for the link credit. The
+    /// wait reports `error.Timeout` when the deadline of the send passes and
+    /// the window stays shut.
     fn transmit(
         self: *Sender,
         payload: []const u8,
         message_format: u32,
         pending: *Pending,
+        deadline: Deadline,
     ) SendError!u32 {
         try self.send_mutex.lock(self.io);
         defer self.send_mutex.unlock(self.io);
@@ -536,12 +680,43 @@ pub const Sender = struct {
         head.more = if (split) true else null;
         const chunk = if (split) payload[0..budget.first] else payload;
 
-        const delivery_id = self.sendFirst(head, chunk, pending) catch |err| {
-            // No octet of the delivery reached the wire, so the credit goes
-            // back to the link.
-            self.releaseCredit();
-            return err;
-        };
+        // The retry is safe, because the session checks the window before it
+        // stamps the delivery id and before it writes the frame, so a frame
+        // that the window refused leaves no trace.
+        var delivery_id: u32 = undefined;
+        while (true) {
+            // The reset runs before the failure check, because the end of the
+            // link sets the event: a reset that ran after the check would
+            // erase that notification, and a send on a closed window would
+            // then wait for an event that already fired. A link that ends in
+            // this gap ends the send one time more through the write below.
+            self.window_ready.reset();
+            if (self.link.failure()) |f| {
+                // No octet of the delivery reached the wire, so the credit
+                // goes back to the link.
+                self.releaseCredit();
+                return f.err;
+            }
+            const id = self.sendFirst(head, chunk, pending) catch |err| {
+                if (err != error.RemoteWindowClosed) {
+                    // No octet of the delivery reached the wire, so the credit
+                    // goes back to the link.
+                    self.releaseCredit();
+                    return err;
+                }
+                if (deadline.passed(self.io)) {
+                    self.releaseCredit();
+                    return error.Timeout;
+                }
+                self.waitWindowRoom() catch |wait_err| {
+                    self.releaseCredit();
+                    return wait_err;
+                };
+                continue;
+            };
+            delivery_id = id;
+            break;
+        }
         if (!split) return delivery_id;
         errdefer self.forget(delivery_id, pending);
 
@@ -554,51 +729,183 @@ pub const Sender = struct {
                 .handle = self.link.handle,
                 .more = if (last) null else true,
             };
-            self.link.session.sendTransfer(body, payload[offset..][0..take]) catch |err| {
-                // Part of the delivery is on the wire, so the remote peer sits
-                // in the SENDING state of figure 2.58. Section 2.6.14 lets the
-                // sender abort the delivery, and the receiver then discards
-                // every octet that arrived.
+            const slice = payload[offset..][0..take];
+            while (true) {
+                // A link that ended here needs no abort: the reason of the
+                // link already ends every later send, and an abort that names
+                // a handle the remote peer detached would be a frame of an
+                // unattached handle.
                 //
-                // An abort that fails leaves that delivery open at the remote
-                // peer, and no later frame can close it. A second delivery
-                // would then start inside the open one, which section 2.6.14
-                // forbids, and its delivery id would land on a continuation
-                // frame, which section 2.7.5 names an error. The link
-                // therefore ends here, so that no later send interleaves.
-                self.abort() catch {
-                    self.link.fail(
-                        error.LinkPartialDelivery,
-                        session_mod.condition.internal_error,
-                        "a delivery stopped part way and the abort failed",
-                    );
+                // The reset runs before the failure check, for the reason at
+                // the first loop above: the end of the link sets the event,
+                // and a reset after the check would erase that notification.
+                self.window_ready.reset();
+                if (self.link.failure()) |f| return f.err;
+                self.link.session.sendTransfer(body, slice) catch |err| {
+                    if (err != error.RemoteWindowClosed) return self.stopDelivery(err);
+                    if (deadline.passed(self.io)) return self.stopDelivery(error.Timeout);
+                    self.waitWindowRoom() catch |wait_err| {
+                        return self.stopDelivery(wait_err);
+                    };
+                    continue;
                 };
-                return err;
-            };
+                break;
+            }
             offset += take;
         }
         return delivery_id;
     }
 
+    /// Waits for the `flow` frame that the router task announces, so that a
+    /// transfer which passed the window of the remote peer reads the window
+    /// one time more.
+    ///
+    /// A flow frame that names no handle, and a flow frame that names another
+    /// handle, update the window of section 2.5.6 without reaching the queue
+    /// of this link, so they set no event here. The wait therefore runs in
+    /// bounded chunks: the chunk ends the wait, the caller reads the window
+    /// one time more through the write that was refused, and a send that
+    /// depends on such a frame proceeds within one chunk instead of waiting
+    /// for the deadline of the call. The wait reports `error.Canceled` only;
+    /// a spurious wakeup and the chunk passing look alike, so the caller reads
+    /// the window and the link state one time more.
+    fn waitWindowRoom(self: *Sender) SendError!void {
+        self.window_ready.waitTimeout(self.io, window_poll_interval) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => {},
+        };
+    }
+
+    /// Ends a delivery that stopped part way, and returns its error.
+    ///
+    /// Part of the delivery is on the wire, so the remote peer sits in the
+    /// SENDING state of figure 2.58. Section 2.6.14 lets the sender abort the
+    /// delivery, and the receiver then discards every octet that arrived.
+    ///
+    /// An abort that fails leaves that delivery open at the remote peer, and
+    /// no later frame can close it. A second delivery would then start inside
+    /// the open one, which section 2.6.14 forbids, and its delivery id would
+    /// land on a continuation frame, which section 2.7.5 names an error. The
+    /// link therefore ends here, so that no later send interleaves.
+    fn stopDelivery(self: *Sender, err: SendError) SendError {
+        self.abort() catch {
+            self.link.fail(
+                error.LinkPartialDelivery,
+                session_mod.condition.internal_error,
+                "a delivery stopped part way and the abort failed",
+            );
+        };
+        return err;
+    }
+
     /// Writes the first transfer frame of a delivery and records the delivery.
     ///
-    /// The table must hold the entry before the frame reaches the wire, or the
-    /// disposition of the remote peer arrives with no task to take it. The
-    /// router task takes the same lock, so it cannot run between the write and
-    /// the insert.
+    /// The table must hold the entry before the disposition of the remote peer
+    /// can reach the task that waits for it, or the disposition arrives with no
+    /// entry to take it. The write does not hold `deliveries_mutex`, because a
+    /// slow remote peer would stall the router task of the link for the whole
+    /// write. The call therefore marks the window with `first_write` before it
+    /// writes, and the router task parks a disposition that arrives in the
+    /// window and names no entry of the table. The call gives the parked
+    /// dispositions that name the entry to the delivery when it records it, so
+    /// no disposition is lost between the write and the insert.
     fn sendFirst(
         self: *Sender,
         head: performatives.Transfer,
         chunk: []const u8,
         pending: *Pending,
     ) SendError!u32 {
-        try self.deliveries_mutex.lock(self.io);
+        // The mark and the capacity travel together, because the mark must be
+        // set before the write and the insert must not grow the table. The
+        // only writer of the table between the two sections is this delivery:
+        // `send_mutex` serializes the deliveries of the link, and the other
+        // tasks only remove entries.
+        {
+            self.deliveries_mutex.lockUncancelable(self.io);
+            defer self.deliveries_mutex.unlock(self.io);
+            try self.pending.ensureUnusedCapacity(self.gpa, 1);
+            self.first_write = true;
+        }
+
+        // The write runs with `deliveries_mutex` free, so the router task reads
+        // the queue of the link while a slow peer holds the socket.
+        const id = self.link.session.sendFirstTransfer(head, chunk) catch |err| {
+            // The frame left no trace on the wire, so no disposition can name
+            // it, and the window ends here.
+            self.clearFirstWrite();
+            return err;
+        };
+
+        self.deliveries_mutex.lockUncancelable(self.io);
         defer self.deliveries_mutex.unlock(self.io);
 
-        try self.pending.ensureUnusedCapacity(self.gpa, 1);
-        const id = try self.link.session.sendFirstTransfer(head, chunk);
         self.pending.putAssumeCapacity(id, pending);
+        self.applyParked(id, pending);
+        self.first_write = false;
         return id;
+    }
+
+    /// Ends the window that `sendFirst` marks before it writes.
+    fn clearFirstWrite(self: *Sender) void {
+        self.deliveries_mutex.lockUncancelable(self.io);
+        defer self.deliveries_mutex.unlock(self.io);
+        self.first_write = false;
+    }
+
+    /// Takes the memory of a disposition frame that arrived while a
+    /// first-frame write was in progress and that named no entry of the table.
+    /// The queue holds at most `parked_slots` frames, and the oldest frame
+    /// leaves it when a new one arrives and the queue is full. The caller
+    /// holds `deliveries_mutex`.
+    fn parkFrame(self: *Sender, frame: Frame) void {
+        if (self.parked_len == parked_slots) {
+            // The frame that leaves the queue is the oldest one. A delivery
+            // that a later frame names takes an id at or above the ids the
+            // session has stamped, so the oldest frame is the one least
+            // likely to name a delivery that arrives later. The queue is
+            // bounded, so a burst of dispositions can still push out the
+            // disposition of the delivery in flight, and that frame leaves
+            // the queue only when it is the oldest and a new frame arrives.
+            // A complete fix publishes the delivery id before the write, and
+            // the session stamps the id under its own lock.
+            self.parked[0].?.deinit();
+            var i: usize = 0;
+            while (i + 1 < self.parked_len) : (i += 1) {
+                self.parked[i] = self.parked[i + 1];
+            }
+            self.parked_len -= 1;
+        }
+        self.parked[self.parked_len] = frame;
+        self.parked_len += 1;
+    }
+
+    /// Gives the outcome of every parked disposition that names
+    /// `delivery_id` to `pending`, and frees the frame of each one it applied.
+    /// A parked disposition that names another id stays in the queue, because
+    /// a later delivery can name it. The caller holds `deliveries_mutex`.
+    fn applyParked(self: *Sender, delivery_id: u32, pending: *Pending) void {
+        var i: usize = 0;
+        while (i < self.parked_len) {
+            const frame = self.parked[i].?;
+            const performative = frame.body.?.disposition;
+            // The frame passed the validity checks of `receiveDisposition`
+            // when it arrived, so `first` is present.
+            const first = performative.first.?;
+            const width = (performative.last orelse first) -% first;
+            if (delivery_id -% first > width) {
+                i += 1;
+                continue;
+            }
+            self.complete(delivery_id, pending, performative);
+            frame.deinit();
+            // Take the applied frame out of the queue and close the gap.
+            var j = i;
+            while (j + 1 < self.parked_len) : (j += 1) {
+                self.parked[j] = self.parked[j + 1];
+            }
+            self.parked[self.parked_len - 1] = null;
+            self.parked_len -= 1;
+        }
     }
 
     /// The number of payload octets that each frame of one delivery takes.
@@ -772,9 +1079,11 @@ pub const Sender = struct {
     /// Reads one frame that the shared link plumbing does not read.
     fn onFrame(context: *anyopaque, frame: Frame) void {
         const self: *Sender = @ptrCast(@alignCast(context));
-        defer frame.deinit();
 
-        const body = frame.body orelse return;
+        const body = frame.body orelse {
+            frame.deinit();
+            return;
+        };
         switch (body) {
             // A drain answer is best effort. The session reports its own
             // failure to every caller of `send`, so a lost answer here needs
@@ -786,20 +1095,34 @@ pub const Sender = struct {
             // parks in `getOne` forever. `Link.detach` cancels the group and
             // waits for the task, so it would never return. `recancel` arms
             // the request again, and the next wait then ends the router.
-            .flow => |performative| if (self.receiveFlow(performative)) |answer| {
-                self.link.session.sendFlow(answer) catch |err| switch (err) {
-                    error.Canceled => self.io.recancel(),
-                    else => {},
-                };
+            .flow => |performative| {
+                // The session updated the window of section 2.5.6 before it
+                // handed this frame to the link, so a send that waits for room
+                // in the window reads it one time more.
+                self.window_ready.set(self.io);
+                if (self.receiveFlow(performative)) |answer| {
+                    self.link.session.sendFlow(answer) catch |err| switch (err) {
+                        error.Canceled => self.io.recancel(),
+                        else => {},
+                    };
+                }
+                frame.deinit();
             },
-            .disposition => |performative| self.receiveDisposition(performative),
-            else => {},
+            // The call takes the memory of the frame in every path: it frees
+            // it, or it parks it for the entry that a first-frame write
+            // records.
+            .disposition => self.receiveDisposition(frame),
+            else => frame.deinit(),
         }
     }
 
     /// Wakes every task that waits inside the sender, because the link ended.
     fn onEnd(context: *anyopaque) void {
         const self: *Sender = @ptrCast(@alignCast(context));
+
+        // The send that waits for the remote window reads the reason of the
+        // link one time more after this wake.
+        self.window_ready.set(self.io);
 
         {
             self.deliveries_mutex.lockUncancelable(self.io);
@@ -881,46 +1204,86 @@ pub const Sender = struct {
     }
 
     /// Gives the outcome of a disposition frame to every delivery that it
-    /// names.
+    /// names. A disposition that arrives while a first-frame write is in
+    /// progress and that names no entry of the table is parked for the entry
+    /// that the write records, so the outcome is not lost between the write
+    /// and the insert. The call takes the memory of the frame in every path.
     ///
     /// Section 2.7.6 makes the frame cover the delivery ids from `first` to
     /// `last`, and it gives the frame no handle, so the session hands one copy
     /// to each attached link and each link picks the ids that it owns.
-    fn receiveDisposition(self: *Sender, performative: performatives.Disposition) void {
+    fn receiveDisposition(self: *Sender, frame: Frame) void {
+        // The caller reads this frame as a disposition, so the body holds one.
+        const performative: performatives.Disposition = frame.body.?.disposition;
+
         // Section 2.7.6: the role names the endpoint that the frame reports
-        // on. A sender reads the frames of the receiver.
-        if (performative.role) |role| {
-            if (role != .receiver) return;
+        // on. A sender reads the frames of the receiver. The field is
+        // mandatory, so a frame without it is malformed, and a malformed
+        // frame reports nothing. It must not read as a report of the
+        // receiver.
+        if (performative.role != .receiver) {
+            frame.deinit();
+            return;
         }
-        const first = performative.first orelse return;
+        const first = performative.first orelse {
+            frame.deinit();
+            return;
+        };
         // Section 2.7.6: `last` "is taken to be the same as first" when it is
         // absent.
         const last = performative.last orelse first;
 
+        // The ids of the set use RFC 1982 serial arithmetic, so the test reads
+        // the distance from `first` and a wrap costs nothing. A range whose
+        // `last` sits serially before its `first` is malformed, and its
+        // distance reads as a width of nearly the whole id space, which would
+        // match nearly every pending delivery. A malformed range matches
+        // nothing.
+        const width = last -% first;
+        if (width >= serial_negative) {
+            frame.deinit();
+            return;
+        }
+
         if (performative.state) |value| {
             // Section 3.4.1 of Part 3: `received` is a state and not an
             // outcome, so the delivery is still in flight.
-            if (value == .received) return;
+            if (value == .received) {
+                frame.deinit();
+                return;
+            }
         } else if (!(performative.settled orelse false)) {
             // The frame carries no outcome and no settlement, so it changes
             // nothing that a `send` waits for.
+            frame.deinit();
             return;
         }
 
         self.deliveries_mutex.lockUncancelable(self.io);
         defer self.deliveries_mutex.unlock(self.io);
 
-        // The ids of the set use RFC 1982 serial arithmetic, so the test reads
-        // the distance from `first` and a wrap costs nothing. The table holds
-        // one entry for each delivery that waits, and a session carries few of
-        // them, so the walk is cheaper than a walk of the id range.
-        const width = last -% first;
+        // The table holds one entry for each delivery that waits, and a
+        // session carries few of them, so the walk is cheaper than a walk of
+        // the id range.
         var it = self.pending.iterator();
         while (it.next()) |entry| {
             const id = entry.key_ptr.*;
             if (id -% first > width) continue;
             self.complete(id, entry.value_ptr.*, performative);
         }
+
+        // The session stamps the delivery id inside the write, so a
+        // disposition can reach the router after the frame that asks for it
+        // left the socket and before the table holds the entry. The write
+        // marks the window with `first_write`, and the frame waits in the
+        // queue until the entry takes it. A frame that no window marked
+        // reports a delivery the table does not hold, and it reports nothing
+        // here.
+        if (self.first_write) {
+            self.parkFrame(frame);
+            return;
+        }
+        frame.deinit();
     }
 
     /// Fills the result of one delivery and wakes the task that waits for it.
@@ -1026,20 +1389,48 @@ const SendTask = struct {
     err: ?anyerror = null,
     /// True after the call returned.
     done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets when it enters the call, so that a test can
+    /// tell a task that started and waits from a task that has not run yet.
+    entered: Io.Event = .unset,
+    /// The event that `run` sets after the call returned, so that a test can
+    /// wait for the call with a named bound.
+    done_event: Io.Event = .unset,
 
     fn run(self: *SendTask) void {
+        self.entered.set(self.sender.io);
         if (self.sender.send(self.payload, self.options)) |result| {
             self.result = result;
         } else |err| {
             self.err = err;
         }
         self.done.store(true, .release);
+        self.done_event.set(self.sender.io);
     }
 
     fn deinit(self: *SendTask) void {
         if (self.result) |result| result.deinit();
     }
 };
+
+/// Waits for `done` with a named bound, and returns whether the flag was set
+/// within the bound. A wait that ends without the flag lets the caller report
+/// the failure through its own assertion, in place of the watchdog stopping
+/// the process for one test. The event ends the wait of each round, and the
+/// clock ends the whole wait, because a spurious wakeup and the bound passing
+/// look alike.
+fn waitFlagged(
+    io: Io,
+    done: *const std.atomic.Value(bool),
+    event: *Io.Event,
+    bound: Io.Timeout,
+) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (!done.load(.acquire)) {
+        if (deadline.passed(io)) return false;
+        event.waitTimeout(io, deadline.timeout()) catch {};
+    }
+    return true;
+}
 
 /// The attach frame that the remote peer answers with.
 fn remoteAttach(name: []const u8, handle: u32, max_message_size: ?u64) framing.Body {
@@ -1077,6 +1468,212 @@ fn remoteDisposition(first: u32, state: ?performatives.DeliveryState) framing.Bo
         .state = state,
     } };
 }
+
+/// The low octet of the descriptor of the transfer performative, section
+/// 2.7.5. The codec writes the descriptor of a performative as a small ulong,
+/// so the octet names the type at a fixed offset of every frame the code
+/// under test writes.
+const transfer_type_code: u8 = 0x14;
+
+/// The low octet of the descriptor of the flow performative, section 2.7.4.
+const flow_type_code: u8 = 0x13;
+
+/// Writes one flow frame through the connection, where the held writer holds
+/// it. The task holds the write lock of the connection for the whole wait, so
+/// the drain answer of the router task waits for it at a cancelation point.
+const BlockerTask = struct {
+    connection: *Connection,
+    channel: u16,
+    io: Io,
+    /// The error of the call, or null when the call returned.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *BlockerTask) void {
+        self.connection.send(self.channel, .{ .flow = .{
+            .next_incoming_id = 0,
+            .incoming_window = 100,
+            .next_outgoing_id = 0,
+            .outgoing_window = 200,
+        } }, "") catch |err| {
+            self.err = err;
+        };
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Cancels the group of the link. The call blocks until the router task
+/// ends, so the test runs it in its own task and watches it with a bound.
+const CancelTask = struct {
+    group: *Io.Group,
+    io: Io,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *CancelTask) void {
+        self.group.cancel(self.io);
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Runs `Sender.attach` in its own task, so that a test can bound the call
+/// with a named assertion in place of the watchdog.
+const AttachTask = struct {
+    session: *Session,
+    options: Options,
+    io: Io,
+    /// The sender of the call, or null when the call failed.
+    result: ?*Sender = null,
+    /// The error of the call, or null when the call returned a sender.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *AttachTask) void {
+        if (Sender.attach(self.session, self.options)) |snd| {
+            self.result = snd;
+        } else |err| {
+            self.err = err;
+        }
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Runs `Sender.detach` in its own task, for the reason at `AttachTask`.
+const DetachTask = struct {
+    sender: *Sender,
+    options: link_mod.DetachOptions,
+    io: Io,
+    /// The error of the call, or null when the call returned.
+    err: ?anyerror = null,
+    /// True after the call returned.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The event that `run` sets after the call returned.
+    done_event: Io.Event = .unset,
+
+    fn run(self: *DetachTask) void {
+        self.sender.detach(self.options) catch |err| {
+            self.err = err;
+        };
+        self.done.store(true, .release);
+        self.done_event.set(self.io);
+    }
+};
+
+/// Waits until `snd.credit()` reads `want`, with a named bound. The wait
+/// proves a presence, so a slow scheduler only delays it, and a value that
+/// never arrives ends the bound and the caller's assertion.
+fn waitCredit(io: Io, snd: *Sender, want: u32, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (snd.credit() != want) {
+        if (deadline.passed(io)) return false;
+        io.sleep(.fromMilliseconds(1), .awake) catch return false;
+    }
+    return true;
+}
+
+/// Waits until `snd.deliveryCount()` reads `want`, with a named bound, for
+/// the reason at `waitCredit`.
+fn waitDeliveryCount(io: Io, snd: *Sender, want: u32, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (snd.deliveryCount() != want) {
+        if (deadline.passed(io)) return false;
+        io.sleep(.fromMilliseconds(1), .awake) catch return false;
+    }
+    return true;
+}
+
+/// A writer that holds the frames of one performative type until the test
+/// releases them, and signals the test when the first held frame arrives.
+///
+/// The writer stands between the stream and the frame counter of the `Peer`,
+/// so every frame that passes it is counted and opens the gates of the
+/// script. A held frame blocks the write path that carries it, which is what
+/// a slow remote peer does to a socket, and it lets a test watch the code
+/// under test while the write of one frame waits.
+const HeldWriter = struct {
+    interface: Writer,
+    io: Io,
+    inner: *Writer,
+    /// The type code of the frames that the writer holds.
+    held_type: u8,
+    /// The number of held-type frames that pass before the holding starts.
+    pass_first: u32,
+    /// The number of held-type frames that passed through.
+    passed: std.atomic.Value(u32),
+    /// The event that the writer sets when the first held frame arrives,
+    /// before the wait. The test waits for it.
+    blocked: Io.Event = .unset,
+    /// True once the blocked event is set, so the event is set one time.
+    blocked_once: std.atomic.Value(bool) = .init(false),
+    /// The event that the test sets to release the held frames.
+    release: Io.Event = .unset,
+
+    const vtable: Writer.VTable = .{ .drain = drain, .flush = flush };
+
+    /// Builds the writer over `inner`. The buffer and `inner` must outlive
+    /// the writer.
+    pub fn init(io: Io, inner: *Writer, held_type: u8, pass_first: u32, buf: []u8) HeldWriter {
+        return .{
+            .interface = .{ .vtable = &vtable, .buffer = buf },
+            .io = io,
+            .inner = inner,
+            .held_type = held_type,
+            .pass_first = pass_first,
+            .passed = .init(0),
+        };
+    }
+
+    /// Returns true when `bytes` is a frame of the held type that the writer
+    /// must hold. The header is eight octets, and the codec writes the type
+    /// code of the descriptor at octet ten.
+    fn isHeld(self: *HeldWriter, bytes: []const u8) bool {
+        if (bytes.len <= 10) return false;
+        if (bytes[10] != self.held_type) return false;
+        return self.passed.load(.monotonic) >= self.pass_first;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HeldWriter = @alignCast(@fieldParentPtr("interface", w));
+        // The write path of the connection buffers one frame and then flushes
+        // it, so the holding lives in `flush`. The drain path forwards.
+        try self.inner.writeAll(w.buffered());
+        _ = w.consumeAll();
+        return self.inner.writeSplat(data, splat);
+    }
+
+    fn flush(w: *Writer) Writer.Error!void {
+        const self: *HeldWriter = @alignCast(@fieldParentPtr("interface", w));
+        const bytes = w.buffered();
+        if (bytes.len != 0) {
+            if (self.isHeld(bytes)) {
+                // Signal the test one time, then wait for the release. A
+                // cancel ends the wait as a write failure, because the test
+                // that tears the writer down owns the cancel.
+                if (!self.blocked_once.swap(true, .acq_rel)) {
+                    self.blocked.set(self.io);
+                }
+                self.release.wait(self.io) catch return error.WriteFailed;
+            }
+            if (bytes[10] == self.held_type and bytes.len > 10) {
+                _ = self.passed.fetchAdd(1, .monotonic);
+            }
+            try self.inner.writeAll(bytes);
+            _ = w.consumeAll();
+        }
+        try self.inner.flush();
+    }
+};
 
 // -------------------------------------------------------------------------
 // The tests of the attach handshake
@@ -1178,11 +1775,140 @@ test "attach reports a timeout when the peer never answers" {
     const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
     defer session.deinit();
 
-    try testing.expectError(error.Timeout, Sender.attach(session, .{ .link = .{
+    var task: AttachTask = .{
+        .session = session,
+        .io = io,
+        .options = .{ .link = .{
+            .name = "link-one",
+            .address = "the-node",
+            .attach_timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
+        } },
+    };
+    var future = try io.concurrent(AttachTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    // A mutation that made the handshake succeed must not leak the sender.
+    if (task.result) |snd| snd.deinit();
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
+}
+
+test "attach refuses a remote that answers with rcv-settle-mode second" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    // Section 2.8.3: second is 1. A receiver that answers with second leaves
+    // every delivery unsettled until the sender settles it with a
+    // disposition, and this module sends no disposition.
+    try appendFrame(&sink, 0, .{ .attach = .{
+        .name = "link-one",
+        .handle = 7,
+        .role = .receiver,
+        .snd_settle_mode = .unsettled,
+        .rcv_settle_mode = .second,
+        .source = .{ .address = .{ .string = "link-one" } },
+        .target = .{ .address = .{ .string = "the-node" } },
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    try testing.expectError(error.LinkRemoteError, Sender.attach(session, .{ .link = .{
         .name = "link-one",
         .address = "the-node",
-        .attach_timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
     } }));
+
+    // Section 2.6.5: a link endpoint that ends with an error detaches, so the
+    // refused link draws one detach frame and no credit.
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    try testing.expectEqual(@as(usize, 1), frames.count(.detach));
+}
+
+test "attach reports a link that the remote peer refused with no target" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    // Section 2.6.3: a peer that will not create a terminus answers with a
+    // null local terminus and then detaches. The local terminus of the
+    // remote receiver is the target.
+    try appendFrame(&sink, 0, .{ .attach = .{
+        .name = "link-one",
+        .handle = 7,
+        .role = .receiver,
+        .snd_settle_mode = .unsettled,
+        .rcv_settle_mode = .first,
+        .source = .{ .address = .{ .string = "link-one" } },
+        .target = null,
+    } }, "");
+    try appendFrame(&sink, 0, .{ .detach = .{ .handle = 7, .closed = true } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    try testing.expectError(error.LinkRefused, Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } }));
+
+    // The refused link must draw the detach of section 2.6.5 and no credit.
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    try testing.expectEqual(@as(usize, 0), frames.count(.flow));
+    try testing.expectEqual(@as(usize, 1), frames.count(.detach));
 }
 
 // -------------------------------------------------------------------------
@@ -1241,15 +1967,27 @@ test "send waits without credit and proceeds when a flow grants it" {
     defer task.deinit();
     var future = try io.concurrent(SendTask.run, .{&task});
 
-    // The call has no credit, so it must write no transfer frame. The wait is
-    // long enough that a send which ignores the credit reaches the wire.
-    try io.sleep(.fromMilliseconds(50), .awake);
-    try testing.expect(!task.done.load(.acquire));
-    try testing.expectEqual(@as(u32, 3), peer.frames());
+    // The task signals that it entered the call, and the counter inside the
+    // credit wait proves that the task reached the wait. The counter is an
+    // observable checkpoint inside the wait, so the test does not rely on
+    // elapsed time after task entry. A send that ignores the credit never
+    // waits, and the bound below ends and the assertion fails.
+    task.entered.wait(io) catch {};
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (snd.credit_waiters.load(.acquire) == 0) {
+        if (deadline.passed(io)) break;
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    const waiting = snd.credit_waiters.load(.acquire) != 0;
+    const frames_before = peer.frames();
 
     gates[2].event.set(io);
     future.await(io);
 
+    // The call had no credit, so it waited for the credit, and it wrote no
+    // transfer frame before the grant.
+    try testing.expect(waiting);
+    try testing.expectEqual(@as(u32, 3), frames_before);
     try testing.expectEqual(@as(?anyerror, null), task.err);
     const result = task.result.?;
     try testing.expectEqual(@as(u32, 0), result.delivery_id);
@@ -1297,9 +2035,24 @@ test "send reports a timeout when no flow grants credit" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
     try testing.expectEqual(@as(u32, 3), peer.frames());
 }
 
@@ -1723,12 +2476,17 @@ test "a modified disposition carries its flags" {
 // The tests of the detach handshake
 // -------------------------------------------------------------------------
 
-/// Waits until the router task of a link reaches its terminal state. The
-/// watchdog bounds the wait.
-fn waitEnded(io: Io, snd: *Sender) !void {
-    while (snd.link.failure() == null) {
-        try io.sleep(.fromMilliseconds(1), .awake);
+/// Waits until the router task of a link reaches its terminal state, with a
+/// named bound in place of an unbounded loop. The wait ends on the event that
+/// `fail` sets, and the clock ends the whole wait, so a link that never ends
+/// fails the caller's assertion in place of the watchdog.
+fn waitEnded(io: Io, snd: *Sender, bound: Io.Timeout) bool {
+    const deadline: Deadline = .start(io, bound);
+    while (!snd.link.ended.isSet()) {
+        if (deadline.passed(io)) return false;
+        snd.link.ended.waitTimeout(io, deadline.timeout()) catch {};
     }
+    return true;
 }
 
 test "a remote detach with an error surfaces the condition and the description" {
@@ -1776,7 +2534,9 @@ test "a remote detach with an error surfaces the condition and the description" 
     } });
     defer snd.deinit();
 
-    try waitEnded(io, snd);
+    // The link must reach its terminal state within a named bound, so a link
+    // that never ends fails this assertion in place of the watchdog.
+    try testing.expect(waitEnded(io, snd, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
     const reason = snd.failure().?;
     try testing.expectEqual(link_mod.Error.LinkRemoteError, reason.err);
     try testing.expectEqualStrings("amqp:link:detach-forced", reason.condition.?);
@@ -1885,7 +2645,21 @@ test "detach reports a timeout when the peer sends no detach" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.detach(.{}));
+    var task: DetachTask = .{ .sender = snd, .options = .{}, .io = io };
+    var future = try io.concurrent(DetachTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
     try testing.expectEqual(link_mod.Error.LinkDetached, snd.failure().?.err);
 }
 
@@ -1959,6 +2733,298 @@ test "two deliveries on one link take two delivery ids" {
         sent.items[0].frame.body.?.transfer.delivery_tag.?.bytes,
         sent.items[1].frame.body.?.transfer.delivery_tag.?.bytes,
     ));
+}
+
+test "the router task reads the queue while a first-frame write waits for a slow peer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 2, 0), "");
+    // The disposition of the first delivery. The test opens its gate while
+    // the write of the second delivery waits for the slow peer.
+    const first_disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(0, .{ .accepted = .{} }), "");
+    // The disposition of the second delivery. It follows the second
+    // transfer frame, so the gate counts the frame that the writer holds.
+    const second_disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(1, .{ .accepted = .{} }), "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = first_disposition_at, .after_frames = Gate.manual },
+        .{ .at = second_disposition_at, .after_frames = 5 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const counter_stream = peer.ready();
+
+    // The writer holds the second transfer frame of the link, so the write
+    // of the second delivery waits for the slow peer.
+    var hold_buf: [4096]u8 = undefined;
+    var held: HeldWriter = .init(
+        io,
+        counter_stream.writer,
+        transfer_type_code,
+        1,
+        &hold_buf,
+    );
+    const stream = connection_mod.Stream{
+        .reader = counter_stream.reader,
+        .writer = &held.interface,
+    };
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    var first: SendTask = .{ .sender = snd, .payload = "one" };
+    defer first.deinit();
+    var second: SendTask = .{ .sender = snd, .payload = "two" };
+    defer second.deinit();
+    var first_future = try io.concurrent(SendTask.run, .{&first});
+
+    // Launching the futures in order does not guarantee that the first task
+    // takes `send_mutex` first, and the two deliveries must take their ids in
+    // order, because the dispositions of the script name the ids. The test
+    // waits with a bound for the first transfer to reach the peer, which is
+    // the fourth frame, before it launches the second task.
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (peer.frames() < 4) {
+        if (deadline.passed(io)) break;
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    const transferred = peer.frames() >= 4;
+
+    var second_future = try io.concurrent(SendTask.run, .{&second});
+
+    // The first delivery waits for its disposition. The second delivery then
+    // writes its transfer frame, and the writer holds it. The test carries no
+    // assertion until the release below, so that every failure path ends the
+    // two tasks before the sender goes away.
+    held.blocked.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+
+    // The disposition of the first delivery arrives while the second write
+    // waits. The write does not hold `deliveries_mutex`, so the router task
+    // reads the queue and ends the first send. A write that held the lock
+    // would park the router task in it, and the wait below would end with
+    // the bound and not with the outcome.
+    gates[2].event.set(io);
+    const finished = waitFlagged(io, &first.done, &first.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // Release the held write, and end both tasks cleanly in every outcome.
+    held.release.set(io);
+    second_future.await(io);
+    first_future.await(io);
+
+    try testing.expect(held.blocked.isSet());
+    try testing.expect(transferred);
+    try testing.expect(finished);
+    try testing.expectEqual(@as(?anyerror, null), first.err);
+    try testing.expect(first.result.?.outcome == .accepted);
+    try testing.expectEqual(@as(?anyerror, null), second.err);
+    try testing.expect(second.result.?.outcome == .accepted);
+
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    try testing.expectEqual(@as(usize, 2), frames.count(.transfer));
+}
+
+test "a disposition that arrives before its entry is parked for the entry" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var snd: Sender = undefined;
+    snd.io = io;
+    snd.gpa = gpa;
+    snd.deliveries_mutex = .init;
+    snd.pending = .empty;
+    snd.first_write = true;
+    snd.parked = .{null} ** parked_slots;
+    snd.parked_len = 0;
+    defer snd.pending.deinit(gpa);
+
+    // Encode one disposition frame and read it back, so the call takes the
+    // memory of a frame the way the router task hands it over.
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try framing.writeFrame(
+        &sink.writer,
+        0,
+        .{ .disposition = .{
+            .role = .receiver,
+            .first = 3,
+            .settled = true,
+            .state = .{ .accepted = .{} },
+        } },
+        "",
+        connection_mod.default_max_frame_size,
+    );
+
+    var read_buf: [512]u8 = undefined;
+    var reader: std.Io.Reader = .fixed(sink.written());
+    const frame = try framing.readFrame(gpa, &reader, &read_buf, read_buf.len);
+
+    // The session stamps the delivery id inside the write, so the disposition
+    // can arrive before the table holds the entry. The frame waits in the
+    // queue.
+    snd.receiveDisposition(frame);
+    try testing.expectEqual(@as(usize, 1), snd.parked_len);
+
+    // A write that records another id leaves the parked frame in the queue,
+    // because a later delivery can name it.
+    try snd.pending.ensureUnusedCapacity(gpa, 2);
+    var other: Pending = .{};
+    snd.pending.putAssumeCapacity(7, &other);
+    snd.applyParked(7, &other);
+    try testing.expectEqual(@as(usize, 1), snd.parked_len);
+
+    // The write that records the named id takes the outcome, and the frame
+    // leaves the queue.
+    var pending: Pending = .{};
+    snd.pending.putAssumeCapacity(3, &pending);
+    defer {
+        if (pending.result) |*result| result.deinit();
+        if (other.result) |*result2| result2.deinit();
+    }
+    snd.applyParked(3, &pending);
+    try testing.expectEqual(@as(usize, 0), snd.parked_len);
+    try testing.expect(pending.result != null);
+    try testing.expect(pending.result.?.outcome == .accepted);
+}
+
+test "the router task ends when a cancel stops its drain answer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    // A grant that gives the link credit, so the test can watch the router
+    // task take it, and so the drain below has credit to answer with.
+    const grant_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteFlow(7, 2, 0), "");
+    // The drain. Section 2.6.7: the sender advances its delivery count until
+    // link-credit is zero, and it answers the receiver with the new state.
+    const drain_at = sink.written().len;
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 100,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 3,
+        .drain = true,
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = grant_at, .after_frames = Gate.manual },
+        .{ .at = drain_at, .after_frames = Gate.manual },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const counter_stream = peer.ready();
+
+    // The writer holds the flow frames, so the blocker below holds the write
+    // lock of the connection, and the drain answer of the router task waits
+    // for that lock at a cancelation point.
+    var hold_buf: [4096]u8 = undefined;
+    var held: HeldWriter = .init(io, counter_stream.writer, flow_type_code, 0, &hold_buf);
+    const stream = connection_mod.Stream{
+        .reader = counter_stream.reader,
+        .writer = &held.interface,
+    };
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The blocker holds the write lock of the connection for the whole test.
+    var blocker: BlockerTask = .{
+        .connection = connection,
+        .channel = session.channel,
+        .io = io,
+    };
+    var blocker_future = try io.concurrent(BlockerTask.run, .{&blocker});
+
+    // The writer holds the frame of the blocker.
+    held.blocked.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+
+    // The grant arrives, and the router task takes it.
+    gates[2].event.set(io);
+    const granted = waitCredit(io, snd, 2, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // The drain arrives. The router task answers it, and the answer waits for
+    // the write lock of the connection at a cancelation point.
+    gates[3].event.set(io);
+    const drained = waitDeliveryCount(io, snd, 3, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    // The cancel fires while the router task waits for the write lock. The
+    // signal ends the wait inside `sendFlow`, and the router task must re-arm
+    // it, or it parks in the queue read and the cancel call never returns.
+    var cancel_task: CancelTask = .{ .group = &snd.link.group, .io = io };
+    var cancel_future: ?Io.Future(void) = null;
+    var router_ended = false;
+    if (granted and drained) {
+        cancel_future = try io.concurrent(CancelTask.run, .{&cancel_task});
+        router_ended = waitFlagged(io, &cancel_task.done, &cancel_task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    }
+
+    // End every task cleanly in every outcome. A router task that swallowed
+    // the cancel parks in the queue read, and closing the queue ends it, so
+    // the cancel call can return.
+    held.release.set(io);
+    blocker_future.await(io);
+    if (cancel_future) |*future| {
+        if (!router_ended) snd.link.queue.close(io);
+        future.await(io);
+    }
+
+    try testing.expect(held.blocked.isSet());
+    try testing.expectEqual(@as(?anyerror, null), blocker.err);
+    try testing.expect(granted);
+    try testing.expect(drained);
+    try testing.expect(router_ended);
 }
 
 test "a received state leaves the delivery in flight" {
@@ -2072,9 +3138,168 @@ test "a disposition without a state and without settlement changes nothing" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.Timeout, snd.send("a-message", .{
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
-    }));
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
+}
+
+test "a disposition without the mandatory role field changes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 1, 0), "");
+    const disposition_at = sink.written().len;
+    // Section 2.7.6 makes the role field mandatory. A frame without it is
+    // malformed, and a malformed frame reports nothing, so it must not read
+    // as a report of the receiver.
+    try appendFrame(&sink, 0, .{ .disposition = .{
+        .role = null,
+        .first = 0,
+        .settled = true,
+        .state = .{ .accepted = .{} },
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = disposition_at, .after_frames = 4 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // A frame without the role field must not end the send, so the call ends
+    // with the timeout and not with an outcome.
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
+}
+
+test "a disposition whose last sits before its first matches nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, null);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, remoteFlow(7, 1, 0), "");
+    const disposition_at = sink.written().len;
+    // The ids of the set use RFC 1982 serial arithmetic, so a range whose
+    // `last` sits serially before its `first` is malformed. Its distance
+    // reads as a width of nearly the whole id space, which matches nearly
+    // every pending delivery.
+    try appendFrame(&sink, 0, .{ .disposition = .{
+        .role = .receiver,
+        .first = 5,
+        .last = 4,
+        .settled = true,
+        .state = .{ .accepted = .{} },
+    } }, "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        .{ .at = disposition_at, .after_frames = 4 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The malformed range names the delivery of id zero only by accident of
+    // the serial arithmetic, and it must not end the send.
+    var task: SendTask = .{ .sender = snd, .payload = "a-message", .options = .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(60), .clock = .awake } },
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 }
 
 test "a remote detach wakes a send that waits for its disposition" {
@@ -2215,11 +3440,15 @@ test "the shared plumbing runs the attach handshake without a concrete link" {
     // The session binds the input handle from the attach frame, so the peer
     // sends one and then detaches without a second frame in between.
     try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    const detach_at = sink.written().len;
     try appendFrame(&sink, 0, .{ .detach = .{ .handle = 7, .closed = true } }, "");
 
     var gates = [_]Gate{
         .{ .at = begin_at, .after_frames = 2 },
         .{ .at = attach_at, .after_frames = 3 },
+        // The test opens this gate only after the handshake ended, so the
+        // detach cannot cross the wait below and end the link before it.
+        .{ .at = detach_at, .after_frames = Gate.manual },
     };
     var peer: Peer = .init(gpa, io, sink.written(), &gates);
     defer peer.deinit();
@@ -2254,6 +3483,17 @@ test "the shared plumbing runs the attach handshake without a concrete link" {
     // frame that follows it ends the link.
     try bare.awaitAttached(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(@as(?u32, 7), bare.remote.handle);
+
+    // The handshake ended, so the test releases the detach frame. The link
+    // must reach its terminal state, and the wait has a named bound in place
+    // of the watchdog.
+    gates[2].event.set(io);
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (!bare.ended.isSet()) {
+        if (deadline.passed(io)) break;
+        bare.ended.waitTimeout(io, deadline.timeout()) catch {};
+    }
+    try testing.expect(bare.ended.isSet());
 }
 
 test "a session that ends under the attach handshake ends the wait" {
@@ -2361,7 +3601,7 @@ test "a split delivery with a delivery id above zero still fits the frame size" 
     try testing.expect(second.outcome == .accepted);
 }
 
-test "a split delivery that the remote window stops ends the link" {
+test "a split delivery waits for a flow that opens the remote window" {
     const gpa = testing.allocator;
     const io = testing.io;
     var watchdog = startWatchdog(io);
@@ -2377,9 +3617,100 @@ test "a split delivery that the remote window stops ends the link" {
     defer sink.deinit();
     try scriptOpen(&sink, 512);
     const begin_at = sink.written().len;
-    // The remote peer opens an incoming window of two frames, and the delivery
-    // takes three. The third transfer therefore stops, and the abort of
-    // section 2.6.14 stops for the same reason.
+    // The remote peer opens an incoming window of two frames, and the
+    // delivery takes three. The third transfer therefore passes the window.
+    try appendFrame(&sink, 0, .{ .begin = .{
+        .remote_channel = 0,
+        .next_outgoing_id = 0,
+        .incoming_window = 2,
+        .outgoing_window = 200,
+    } }, "");
+    const attach_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteAttach("link-one", 7, null), "");
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 2,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 5,
+    } }, "");
+    const open_at = sink.written().len;
+    // Section 2.5.6: the receiver replenishes the window with a flow frame.
+    // This one opens a window of 100 frames.
+    try appendFrame(&sink, 0, .{ .flow = .{
+        .next_incoming_id = 0,
+        .incoming_window = 100,
+        .next_outgoing_id = 0,
+        .outgoing_window = 200,
+        .handle = 7,
+        .delivery_count = 0,
+        .link_credit = 5,
+    } }, "");
+    const disposition_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteDisposition(0, .{ .accepted = .{} }), "");
+
+    var gates = [_]Gate{
+        .{ .at = begin_at, .after_frames = 2 },
+        .{ .at = attach_at, .after_frames = 3 },
+        // The opening flow follows the two transfer frames that fill the
+        // window of two.
+        .{ .at = open_at, .after_frames = 5 },
+        // The delivery takes three frames, so the disposition follows frame 6.
+        .{ .at = disposition_at, .after_frames = 6 },
+    };
+    var peer: Peer = .init(gpa, io, sink.written(), &gates);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 8 });
+    defer session.deinit();
+
+    const snd = try Sender.attach(session, .{ .link = .{
+        .name = "link-one",
+        .address = "the-node",
+    } });
+    defer snd.deinit();
+
+    // The send waits for the flow that opens the window, and the delivery
+    // completes once the window opens. A send that ended the link at the
+    // closed window would fail this call with LinkPartialDelivery.
+    const result = try snd.send(&payload, .{});
+    defer result.deinit();
+    try testing.expect(result.outcome == .accepted);
+    try testing.expect(snd.link.failure() == null);
+
+    var frames: SentFrames = try .parse(gpa, peer.sent());
+    defer frames.deinit();
+    var sent: std.ArrayListUnmanaged(SentFrame) = .empty;
+    defer sent.deinit(gpa);
+    try frames.all(.transfer, &sent);
+    try testing.expectEqual(@as(usize, 3), sent.items.len);
+}
+
+test "a split delivery whose window stays shut ends with a timeout and ends the link" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: session_mod.Storage = try .init(gpa, 8);
+    defer storage.deinit(gpa);
+
+    var payload: [1200]u8 = undefined;
+    for (&payload, 0..) |*byte, index| byte.* = @truncate(index);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink, 512);
+    const begin_at = sink.written().len;
+    // The remote peer opens an incoming window of two frames, and the
+    // delivery takes three. The third transfer passes the window and waits
+    // for a flow frame that opens it, which the script never sends.
     try appendFrame(&sink, 0, .{ .begin = .{
         .remote_channel = 0,
         .next_outgoing_id = 0,
@@ -2418,7 +3749,27 @@ test "a split delivery that the remote window stops ends the link" {
     } });
     defer snd.deinit();
 
-    try testing.expectError(error.RemoteWindowClosed, snd.send(&payload, .{}));
+    // The timeout is short, so the test ends with a name and not with the
+    // watchdog kill. The delivery stops part way, and the abort of section
+    // 2.6.14 stops for the same reason: the window is shut.
+    var task: SendTask = .{ .sender = snd, .payload = &payload, .options = .{
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } },
+    } };
+    defer task.deinit();
+    var future = try io.concurrent(SendTask.run, .{&task});
+
+    // The call carries a short timeout, so it must return within a generous
+    // bound. A call that ignores its own timeout fails the assertion below
+    // in place of the watchdog stopping the process for one test.
+    const returned = waitFlagged(io, &task.done, &task.done_event, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (!returned) {
+        _ = future.cancel(io);
+    }
+    // Every outcome consumes the future, so it does not leak.
+    future.await(io);
+
+    try testing.expect(returned);
+    try testing.expectEqual(@as(?anyerror, error.Timeout), task.err);
 
     // The remote peer holds an open delivery that no frame can close, so the
     // link refuses every later send. A link that stayed usable would start a
