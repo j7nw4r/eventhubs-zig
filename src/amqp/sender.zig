@@ -96,6 +96,14 @@ pub const max_delivery_tag_len: usize = 32;
 /// and the queue is full.
 const parked_slots: usize = 4;
 
+/// The interval at which a send that waits for the window of the remote peer
+/// reads the window one time more. A flow frame that names no handle, and a
+/// flow frame that names another handle, update the window of section 2.5.6
+/// without reaching the queue of this link, so they set no event, and the
+/// chunk is what ends a wait that depends on such a frame.
+const window_poll_interval: Io.Timeout =
+    .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+
 // -------------------------------------------------------------------------
 // The errors
 // -------------------------------------------------------------------------
@@ -279,6 +287,11 @@ pub const Sender = struct {
     credit_mutex: Io.Mutex,
     /// The condition that a `send` without credit waits on.
     credit_ready: Io.Condition,
+    /// The number of sends that wait for credit inside `reserveCredit`. A
+    /// send takes its unit of credit before it holds `send_mutex`, so more
+    /// than one send can wait at the same time. The counter marks the credit
+    /// wait, so a test can watch the path that a send without credit takes.
+    credit_waiters: std.atomic.Value(u32),
     /// The delivery count of section 2.6.7. It counts messages, not frames.
     delivery_count: u32,
     /// The credit of section 2.6.7. It is the number of messages that this
@@ -354,6 +367,7 @@ pub const Sender = struct {
             .window_ready = .unset,
             .credit_mutex = .init,
             .credit_ready = .init,
+            .credit_waiters = .init(0),
             // Section 2.6.7: "The link-credit and available variables are
             // initialized to zero. The drain flag is initialized to false."
             .delivery_count = options.initial_delivery_count,
@@ -398,7 +412,22 @@ pub const Sender = struct {
             .desired_capabilities = options.link.desired_capabilities,
             .properties = options.link.properties,
         });
-        try self.link.awaitAttached(options.link.attach_timeout);
+        self.link.awaitAttached(options.link.attach_timeout) catch |err| {
+            // Section 2.6.3 and 2.8.3: the detach of a refused link can cross
+            // the wait above, and the wait then ends with the reason of the
+            // detach instead of the classification of the answer. A clean
+            // detach of the remote peer keeps the classification of the answer
+            // it carries, and any other reason ends the handshake with itself.
+            if (err == error.LinkDetached) {
+                if (self.link.remote.rcv_settle_mode == .second) {
+                    return error.LinkRemoteError;
+                }
+                if (self.link.remote.target_absent) {
+                    return error.LinkRefused;
+                }
+            }
+            return err;
+        };
 
         // Section 2.8.3: rcv-settle-mode second leaves a delivery unsettled
         // until the sender settles it with a disposition. This module sends no
@@ -585,6 +614,12 @@ pub const Sender = struct {
             if (timer == null and deadline.at != null) {
                 timer = try self.io.concurrent(wakeAtDeadline, .{ self, deadline });
             }
+            // The counter marks the credit wait, so a test can watch the path
+            // that a send without credit takes. The defer runs when the wait
+            // ends by wakeup or by error, and the loop runs it one time more
+            // before the next wait.
+            _ = self.credit_waiters.fetchAdd(1, .release);
+            defer _ = self.credit_waiters.fetchSub(1, .release);
             try self.credit_ready.wait(self.io, &self.credit_mutex);
         }
     }
@@ -650,13 +685,18 @@ pub const Sender = struct {
         // that the window refused leaves no trace.
         var delivery_id: u32 = undefined;
         while (true) {
+            // The reset runs before the failure check, because the end of the
+            // link sets the event: a reset that ran after the check would
+            // erase that notification, and a send on a closed window would
+            // then wait for an event that already fired. A link that ends in
+            // this gap ends the send one time more through the write below.
+            self.window_ready.reset();
             if (self.link.failure()) |f| {
                 // No octet of the delivery reached the wire, so the credit
                 // goes back to the link.
                 self.releaseCredit();
                 return f.err;
             }
-            self.window_ready.reset();
             const id = self.sendFirst(head, chunk, pending) catch |err| {
                 if (err != error.RemoteWindowClosed) {
                     // No octet of the delivery reached the wire, so the credit
@@ -668,7 +708,7 @@ pub const Sender = struct {
                     self.releaseCredit();
                     return error.Timeout;
                 }
-                self.waitWindowRoom(deadline) catch |wait_err| {
+                self.waitWindowRoom() catch |wait_err| {
                     self.releaseCredit();
                     return wait_err;
                 };
@@ -695,12 +735,16 @@ pub const Sender = struct {
                 // link already ends every later send, and an abort that names
                 // a handle the remote peer detached would be a frame of an
                 // unattached handle.
-                if (self.link.failure()) |f| return f.err;
+                //
+                // The reset runs before the failure check, for the reason at
+                // the first loop above: the end of the link sets the event,
+                // and a reset after the check would erase that notification.
                 self.window_ready.reset();
+                if (self.link.failure()) |f| return f.err;
                 self.link.session.sendTransfer(body, slice) catch |err| {
                     if (err != error.RemoteWindowClosed) return self.stopDelivery(err);
                     if (deadline.passed(self.io)) return self.stopDelivery(error.Timeout);
-                    self.waitWindowRoom(deadline) catch |wait_err| {
+                    self.waitWindowRoom() catch |wait_err| {
                         return self.stopDelivery(wait_err);
                     };
                     continue;
@@ -716,16 +760,17 @@ pub const Sender = struct {
     /// transfer which passed the window of the remote peer reads the window
     /// one time more.
     ///
-    /// A flow frame that names no handle updates the window of section 2.5.6
-    /// without reaching the queue of this link, so it sets no event here. A
-    /// send that depends on such a frame alone waits until the deadline of
-    /// the call, and it reads the window one time more at that point: the
-    /// send proceeds when the window opened, and it ends with `error.Timeout`
-    /// when it did not. The wait reports `error.Canceled` only; a spurious
-    /// wakeup and the deadline passing look alike, so the caller reads the
-    /// clock and the link state one time more.
-    fn waitWindowRoom(self: *Sender, deadline: Deadline) SendError!void {
-        self.window_ready.waitTimeout(self.io, deadline.timeout()) catch |err| switch (err) {
+    /// A flow frame that names no handle, and a flow frame that names another
+    /// handle, update the window of section 2.5.6 without reaching the queue
+    /// of this link, so they set no event here. The wait therefore runs in
+    /// bounded chunks: the chunk ends the wait, the caller reads the window
+    /// one time more through the write that was refused, and a send that
+    /// depends on such a frame proceeds within one chunk instead of waiting
+    /// for the deadline of the call. The wait reports `error.Canceled` only;
+    /// a spurious wakeup and the chunk passing look alike, so the caller reads
+    /// the window and the link state one time more.
+    fn waitWindowRoom(self: *Sender) SendError!void {
+        self.window_ready.waitTimeout(self.io, window_poll_interval) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Timeout => {},
         };
@@ -814,10 +859,15 @@ pub const Sender = struct {
     /// holds `deliveries_mutex`.
     fn parkFrame(self: *Sender, frame: Frame) void {
         if (self.parked_len == parked_slots) {
-            // The frame that leaves the queue is the oldest one. It named no
-            // entry of the table when it arrived, and a delivery that a later
-            // frame names takes an id above the ids the queue has seen, so the
-            // frame that leaves names no delivery that arrives later.
+            // The frame that leaves the queue is the oldest one. A delivery
+            // that a later frame names takes an id at or above the ids the
+            // session has stamped, so the oldest frame is the one least
+            // likely to name a delivery that arrives later. The queue is
+            // bounded, so a burst of dispositions can still push out the
+            // disposition of the delivery in flight, and that frame leaves
+            // the queue only when it is the oldest and a new frame arrives.
+            // A complete fix publishes the delivery id before the write, and
+            // the session stamps the id under its own lock.
             self.parked[0].?.deinit();
             var i: usize = 0;
             while (i + 1 < self.parked_len) : (i += 1) {
@@ -1917,30 +1967,26 @@ test "send waits without credit and proceeds when a flow grants it" {
     defer task.deinit();
     var future = try io.concurrent(SendTask.run, .{&task});
 
-    // The task signals that it entered the call, so the check below cannot
-    // pass against a task that has not run yet.
+    // The task signals that it entered the call, and the counter inside the
+    // credit wait proves that the task reached the wait. The counter is an
+    // observable checkpoint inside the wait, so the test does not rely on
+    // elapsed time after task entry. A send that ignores the credit never
+    // waits, and the bound below ends and the assertion fails.
     task.entered.wait(io) catch {};
-
-    // A send that ignores the credit reaches the wire at once: the transfer
-    // frame is the fourth frame, so the gate of the disposition opens, and
-    // the call ends before the credit arrives. The wait has a bound, so the
-    // broken send fails the assertion below in place of the watchdog, and
-    // the correct send never ends the call here, because the credit has not
-    // arrived.
-    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
-    while (!task.done.load(.acquire)) {
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (snd.credit_waiters.load(.acquire) == 0) {
         if (deadline.passed(io)) break;
-        task.done_event.waitTimeout(io, deadline.timeout()) catch {};
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
     }
-    const ended_early = task.done.load(.acquire);
+    const waiting = snd.credit_waiters.load(.acquire) != 0;
     const frames_before = peer.frames();
 
     gates[2].event.set(io);
     future.await(io);
 
-    // The call had no credit, so it wrote no transfer frame before the grant,
-    // and it did not end before the grant.
-    try testing.expect(!ended_early);
+    // The call had no credit, so it waited for the credit, and it wrote no
+    // transfer frame before the grant.
+    try testing.expect(waiting);
     try testing.expectEqual(@as(u32, 3), frames_before);
     try testing.expectEqual(@as(?anyerror, null), task.err);
     const result = task.result.?;
@@ -2757,13 +2803,25 @@ test "the router task reads the queue while a first-frame write waits for a slow
     var second: SendTask = .{ .sender = snd, .payload = "two" };
     defer second.deinit();
     var first_future = try io.concurrent(SendTask.run, .{&first});
+
+    // Launching the futures in order does not guarantee that the first task
+    // takes `send_mutex` first, and the two deliveries must take their ids in
+    // order, because the dispositions of the script name the ids. The test
+    // waits with a bound for the first transfer to reach the peer, which is
+    // the fourth frame, before it launches the second task.
+    const deadline: Deadline = .start(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    while (peer.frames() < 4) {
+        if (deadline.passed(io)) break;
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    const transferred = peer.frames() >= 4;
+
     var second_future = try io.concurrent(SendTask.run, .{&second});
 
-    // The first delivery writes its transfer frame and waits for its
-    // disposition. The second delivery then writes its transfer frame, and
-    // the writer holds it. The test carries no assertion until the release
-    // below, so that every failure path ends the two tasks before the
-    // sender goes away.
+    // The first delivery waits for its disposition. The second delivery then
+    // writes its transfer frame, and the writer holds it. The test carries no
+    // assertion until the release below, so that every failure path ends the
+    // two tasks before the sender goes away.
     held.blocked.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
 
     // The disposition of the first delivery arrives while the second write
@@ -2780,6 +2838,7 @@ test "the router task reads the queue while a first-frame write waits for a slow
     first_future.await(io);
 
     try testing.expect(held.blocked.isSet());
+    try testing.expect(transferred);
     try testing.expect(finished);
     try testing.expectEqual(@as(?anyerror, null), first.err);
     try testing.expect(first.result.?.outcome == .accepted);
