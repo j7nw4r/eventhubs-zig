@@ -59,6 +59,10 @@ pub const batch_message_format = event_data.batch_message_format;
 /// hash places a keyed event on the same partition as the other SDK clients.
 pub const partition_hash = @import("partition_hash.zig");
 
+/// The partition assignment of the buffered producer: round robin and
+/// partition-key routing over the partition list the client read at open.
+pub const partition_resolver = @import("partition_resolver.zig");
+
 /// The data models of the management client: the hub properties and the
 /// partition properties.
 pub const models = @import("models.zig");
@@ -127,6 +131,7 @@ test {
     _ = cbs;
     _ = event_data;
     _ = partition_hash;
+    _ = partition_resolver;
     _ = models;
     _ = management;
     _ = client;
