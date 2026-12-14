@@ -177,11 +177,27 @@ pub const CommandQueue = struct {
     }
 
     /// Takes the command at the head. The caller holds the mutex.
+    ///
+    /// The consumed prefix is reclaimed when the queue drains and, once more
+    /// than half the array is consumed, by compacting the live tail to the
+    /// front. Without the compaction a queue that never fully drains, a
+    /// sustained backlog, would grow the array with the lifetime throughput.
+    /// The compaction is amortized O(1): it moves at most half the array and
+    /// runs once every half-array of takes.
     fn take(self: *CommandQueue) Command {
         const command = self.items.items[self.head];
         self.head += 1;
         if (self.head == self.items.items.len) {
             self.items.clearRetainingCapacity();
+            self.head = 0;
+        } else if (self.head * 2 >= self.items.items.len) {
+            const remaining = self.items.items.len - self.head;
+            std.mem.copyForwards(
+                Command,
+                self.items.items[0..remaining],
+                self.items.items[self.head..self.items.items.len],
+            );
+            self.items.items = self.items.items[0..remaining];
             self.head = 0;
         }
         return command;
@@ -292,21 +308,25 @@ pub const FlushBarrier = struct {
     pub const WaitError = error{ClientClosed};
 
     /// Marks the barrier complete. The caller must not touch the barrier
-    /// after this call returns.
+    /// after this call returns. The broadcast runs under the mutex: the
+    /// woken waiter re-acquires the mutex before it can observe the state and
+    /// let the flush caller free the barrier, so the notification finishes
+    /// before the barrier memory can be released.
     pub fn complete(self: *FlushBarrier, io: Io) void {
         self.mutex.lockUncancelable(io);
         self.state = .completed;
-        self.mutex.unlock(io);
         self.cond.broadcast(io);
+        self.mutex.unlock(io);
     }
 
     /// Cancels the barrier. The caller must not touch the barrier after this
-    /// call returns.
+    /// call returns. The broadcast runs under the mutex, for the reason at
+    /// `complete`.
     pub fn cancel(self: *FlushBarrier, io: Io) void {
         self.mutex.lockUncancelable(io);
         self.state = .cancelled;
-        self.mutex.unlock(io);
         self.cond.broadcast(io);
+        self.mutex.unlock(io);
     }
 
     /// Waits for the barrier to complete or cancel. The wait does not
@@ -343,7 +363,20 @@ fn timerRun(ctx: *TimerContext) void {
         ctx.gpa.destroy(ctx);
         return;
     };
-    ctx.queue.putOne(ctx.io, .{ .timeout = .{ .generation = ctx.generation } }) catch {};
+    // Deliver the timeout. A closed queue ends the task: the worker drains
+    // the batch on shutdown, so the trigger is no longer needed. A transient
+    // allocation failure is retried, so the partial batch is not stranded
+    // without its flush trigger; a cancelation ends the retry as well.
+    while (true) {
+        ctx.queue.putOne(ctx.io, .{ .timeout = .{ .generation = ctx.generation } }) catch |err| switch (err) {
+            error.Closed => break,
+            error.OutOfMemory => {
+                ctx.io.sleep(.fromMilliseconds(1), .awake) catch break;
+                continue;
+            },
+        };
+        break;
+    }
     ctx.gpa.destroy(ctx);
 }
 
@@ -486,20 +519,22 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
                     return;
                 };
             }
+            // Reserve the bookkeeping slot before the batch takes the event,
+            // so the append cannot fail after the encoded bytes are in the
+            // batch. A failure here leaves the batch untouched.
+            self.pending.ensureUnusedCapacity(self.gpa, 1) catch |err| {
+                self.failOne(event, err);
+                return;
+            };
             const added = self.batch.?.tryAdd(event) catch |err| {
                 self.failOne(event, err);
                 return;
             };
             if (added) {
-                self.pending.append(self.gpa, event) catch |err| {
-                    // The event is in the batch already. The failure report
-                    // releases its permit, and the next send carries the
-                    // bytes. An allocation failure this late degrades the
-                    // bookkeeping, not the wire.
-                    self.failOne(event, err);
-                    return;
-                };
-                self.armTimer();
+                self.pending.appendAssumeCapacity(event);
+                // With no timer the partial batch waits for the next command
+                // forever, so a failed arm sends it at once.
+                if (!self.armTimer()) self.sendAndReset();
                 return;
             }
             if (self.batch.?.isEmpty()) {
@@ -509,18 +544,22 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
                 return;
             }
             // The batch is full. Send it, then add the event to the fresh
-            // batch.
+            // batch. A failed send dropped the batch, so recreate it. The
+            // reserved slot survives the reset, which retains the allocation.
             self.sendAndReset();
+            if (self.batch == null) {
+                self.batch = self.send_client.createPartitionBatch(self.partition_id) catch |err| {
+                    self.failOne(event, err);
+                    return;
+                };
+            }
             const refit = self.batch.?.tryAdd(event) catch |err| {
                 self.failOne(event, err);
                 return;
             };
             if (refit) {
-                self.pending.append(self.gpa, event) catch |err| {
-                    self.failOne(event, err);
-                    return;
-                };
-                self.armTimer();
+                self.pending.appendAssumeCapacity(event);
+                if (!self.armTimer()) self.sendAndReset();
             } else {
                 self.failOversized(event);
             }
@@ -562,6 +601,14 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
                     .events = self.pending.items,
                     .err = err,
                 });
+                // The send can fail before the envelope is taken, and then
+                // the batch still holds the events' bytes. Left in place they
+                // would go out again with later events, after the application
+                // already heard them fail. Drop the batch; the next event
+                // recreates it. A send that failed after the envelope was
+                // taken left an empty batch, which the drop also frees.
+                batch.deinit();
+                self.batch = null;
             }
             self.pending.clearRetainingCapacity();
         }
@@ -597,29 +644,38 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
         }
 
         /// Arms the max-wait timer for the active batch when none is armed.
-        fn armTimer(self: *Self) void {
-            if (self.timer_active) return;
-            const ctx = self.gpa.create(TimerContext) catch return;
+        ///
+        /// Returns false when the timer could not be armed. The caller must
+        /// then send the partial batch itself: with no timer the batch waits
+        /// for a trigger that never arrives.
+        fn armTimer(self: *Self) bool {
+            if (self.timer_active) return true;
+            // Read the generation before the task spawns: the task frees the
+            // context, so reading ctx.generation after the spawn would be a
+            // use-after-free.
+            const generation = self.generation;
+            const ctx = self.gpa.create(TimerContext) catch return false;
             ctx.* = .{
                 .gpa = self.gpa,
                 .io = self.io,
                 .queue = self.queue,
                 .max_wait = self.max_wait_time,
-                .generation = self.generation,
+                .generation = generation,
             };
             var future = self.io.concurrent(timerRun, .{ctx}) catch {
                 // The timer task never runs, so it never frees the context.
                 self.gpa.destroy(ctx);
-                return;
+                return false;
             };
-            self.timers.append(self.gpa, .{ .future = future, .generation = ctx.generation }) catch {
+            self.timers.append(self.gpa, .{ .future = future, .generation = generation }) catch {
                 // The slot is lost, so the exit path cannot join it: cancel
                 // and join here instead. The task frees its own context.
                 future.cancel(self.io);
                 future.await(self.io);
-                return;
+                return false;
             };
             self.timer_active = true;
+            return true;
         }
 
         /// Consumes the timer slot that armed one timeout: the task put the
