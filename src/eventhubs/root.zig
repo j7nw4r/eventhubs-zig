@@ -153,4 +153,7 @@ test {
     // file; the import from a test block registers them without compiling
     // the file into the library.
     _ = @import("recovery_wire_test.zig");
+    // The buffered producer tests live in their own file for the same
+    // reason: the mock seam and the harness stay out of the library.
+    _ = @import("buffered_producer_test.zig");
 }
