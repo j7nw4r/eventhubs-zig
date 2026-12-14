@@ -420,7 +420,7 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
 
         /// Runs the worker until the queue closes or the client abandons the
         /// events.
-        fn run(self: *Self) void {
+        pub fn run(self: *Self) void {
             while (true) {
                 if (self.abandon.load(.acquire)) break;
                 const command = self.queue.getOne(self.io) catch |err| switch (err) {
@@ -459,7 +459,7 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
                     },
                     .timeout => |timeout| {
                         self.consumeTimer(timeout.generation);
-                        if (timeout.generation == self.generation and !self.pending.isEmpty()) {
+                        if (timeout.generation == self.generation and self.pending.items.len != 0) {
                             self.sendAndReset();
                         }
                     },
@@ -607,7 +607,7 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
                 .max_wait = self.max_wait_time,
                 .generation = self.generation,
             };
-            const future = self.io.concurrent(timerRun, .{ctx}) catch {
+            var future = self.io.concurrent(timerRun, .{ctx}) catch {
                 // The timer task never runs, so it never frees the context.
                 self.gpa.destroy(ctx);
                 return;
@@ -628,7 +628,7 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
             self.timer_active = false;
             for (self.timers.items, 0..) |slot, index| {
                 if (slot.generation == generation) {
-                    const dead = self.timers.orderedRemove(index);
+                    var dead = self.timers.orderedRemove(index);
                     dead.future.await(self.io);
                     return;
                 }
@@ -640,8 +640,8 @@ pub fn PartitionWorker(comptime SendClient: type, comptime Batch: type) type {
         fn release(self: *Self, count: usize) void {
             if (count == 0) return;
             self.capacity.release(self.io, count);
-            self.buffered.fetchSub(count, .acq_rel);
-            self.total_buffered.fetchSub(count, .acq_rel);
+            _ = self.buffered.fetchSub(count, .acq_rel);
+            _ = self.total_buffered.fetchSub(count, .acq_rel);
         }
 
         /// Drops every event that the worker still holds after an immediate

@@ -233,6 +233,10 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
 
             const self = try gpa.create(Self);
             errdefer {
+                // A failed open stops the workers that already run: nothing
+                // may outlive the error return, and the teardown frees the
+                // queues and counters they reference.
+                self.stopWorkers(true);
                 self.teardown();
                 gpa.destroy(self);
             }
@@ -374,17 +378,22 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             // critical section against the shutdown reset.
             state.accounting.lockUncancelable(self.io);
             defer state.accounting.unlock(self.io);
-            state.buffered.fetchAdd(1, .acq_rel);
-            self.total_buffered.?.fetchAdd(1, .acq_rel);
+            _ = state.buffered.fetchAdd(1, .acq_rel);
+            _ = self.total_buffered.?.fetchAdd(1, .acq_rel);
             state.queue.putOne(self.io, .{ .event = event }) catch |err| switch (err) {
-                error.Closed, error.OutOfMemory => {
-                    // The worker never saw the event, so it never decrements
-                    // for it: roll the counts and the permit back.
-                    state.buffered.fetchSub(1, .acq_rel);
-                    self.total_buffered.?.fetchSub(1, .acq_rel);
+                // The worker never saw the event, so it never decrements
+                // for it: roll the counts and the permit back.
+                error.Closed => {
+                    _ = state.buffered.fetchSub(1, .acq_rel);
+                    _ = self.total_buffered.?.fetchSub(1, .acq_rel);
                     state.capacity.release(self.io, 1);
-                    if (err == error.Closed) return errors.EventHubsError.ClientClosed;
-                    return err;
+                    return errors.EventHubsError.ClientClosed;
+                },
+                error.OutOfMemory => {
+                    _ = state.buffered.fetchSub(1, .acq_rel);
+                    _ = self.total_buffered.?.fetchSub(1, .acq_rel);
+                    state.capacity.release(self.io, 1);
+                    return error.OutOfMemory;
                 },
             };
         }
@@ -443,13 +452,13 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
                         // the flush skips it, like a stopped worker.
                         continue;
                     },
-                    else => {
+                    error.OutOfMemory => {
                         // Allocation failed after some barriers reached
                         // their queues. Wait for the sent ones, so the
                         // worker's completion writes land on live barriers,
                         // then report.
-                        self.waitBarriers(barriers[0..sent]);
-                        return err;
+                        _ = self.waitBarriers(barriers[0..sent]);
+                        return error.OutOfMemory;
                     },
                 };
                 sent += 1;

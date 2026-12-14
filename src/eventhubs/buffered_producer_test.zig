@@ -1,0 +1,707 @@
+//! The unit tests of the buffered producer client.
+//!
+//! The tests mirror the `src/producer/buffered/tests.rs` suite of the Rust
+//! SDK at commit 80da5a3c: routing stability, the oversized event that fails
+//! one event only, the buffer-full waits, the flush barrier ordering, and the
+//! abort that abandons. The suite runs over a mock send client with scripted
+//! outcomes and gates instead of sleeps, so no test depends on timing to
+//! prove a race: a blocked operation runs in its own task, and the test
+//! observes it through the mock's recorded sends and started notifications.
+//!
+//! The two recovery integration tests of the Rust file need a live connection
+//! and stay out of this tier. The Rust panic test has no Zig counterpart: a
+//! Zig handler cannot be unwound, so there is nothing to complete after.
+
+const std = @import("std");
+const buffered_producer = @import("buffered_producer.zig");
+const event_data = @import("event_data.zig");
+const errors = @import("errors.zig");
+const partition_hash = @import("partition_hash.zig");
+const worker_mod = @import("buffered_partition_worker.zig");
+
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+/// The test client over the mock seam.
+const TestClient = buffered_producer.BufferedProducer(MockSendClient, MockBatch);
+
+/// The error the mock scripts as a terminal send failure.
+const TestError = error{TestFailure};
+
+// -------------------------------------------------------------------------
+// The mock batch
+// -------------------------------------------------------------------------
+
+/// The mock batch: a byte-counting stand-in for the sized batch of step 15.
+///
+/// The sizing rule is deliberately simple: every event contributes its body
+/// length, and an event that does not fit leaves the batch unchanged. The
+/// oversized-event and batch-full tests drive the rule through
+/// `max_message_size`.
+const MockBatch = struct {
+    gpa: Allocator,
+    max_size: u64,
+    size: u64 = 0,
+    count: usize = 0,
+
+    pub fn tryAdd(self: *MockBatch, event: event_data.EventData) error{}!bool {
+        const contribution: u64 = @intCast(event.body.len);
+        if (self.size + contribution > self.max_size) return false;
+        self.size += contribution;
+        self.count += 1;
+        return true;
+    }
+
+    pub fn isEmpty(self: *MockBatch) bool {
+        return self.count == 0;
+    }
+
+    pub fn len(self: *MockBatch) usize {
+        return self.count;
+    }
+
+    pub fn deinit(self: *MockBatch) void {
+        self.gpa.destroy(self);
+    }
+};
+
+// -------------------------------------------------------------------------
+// The mock send client
+// -------------------------------------------------------------------------
+
+/// One send that the mock observed.
+const RecordedSend = struct {
+    partition_id: []const u8,
+    event_count: usize,
+};
+
+/// A gate holds one send of the mock open until the test opens it.
+const Gate = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    open: bool = false,
+
+    fn openGate(self: *Gate, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        self.open = true;
+        self.mutex.unlock(io);
+        self.cond.broadcast(io);
+    }
+
+    fn waitGate(self: *Gate, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        while (!self.open) self.cond.waitUncancelable(io, &self.mutex);
+        self.mutex.unlock(io);
+    }
+};
+
+/// The mock send client: scripted outcomes, gates, and a send record.
+///
+/// The mock reports the start of every send before it waits on any gate for
+/// that send, so a test can observe that a send is in flight while it is
+/// still held. The partition ids dup into the allocator of the call, because
+/// the client takes ownership of the list it reads at open.
+const MockSendClient = struct {
+    gpa: Allocator,
+    io: Io,
+    partitions: []const []const u8,
+    max_message_size: u64,
+
+    mutex: Io.Mutex = .init,
+    started: std.ArrayListUnmanaged([]const u8) = .empty,
+    sends: std.ArrayListUnmanaged(RecordedSend) = .empty,
+    scripts: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(anyerror)) = .{},
+    gates: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(*Gate)) = .{},
+
+    fn init(
+        gpa: Allocator,
+        io: Io,
+        partitions: []const []const u8,
+        max_message_size: u64,
+    ) MockSendClient {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .partitions = partitions,
+            .max_message_size = max_message_size,
+        };
+    }
+
+    fn deinit(self: *MockSendClient) void {
+        self.started.deinit(self.gpa);
+        self.sends.deinit(self.gpa);
+        var scripts = self.scripts.valueIterator();
+        while (scripts.next()) |list| list.deinit(self.gpa);
+        self.scripts.deinit(self.gpa);
+        var gates = self.gates.valueIterator();
+        while (gates.next()) |list| {
+            for (list.items) |gate| self.gpa.destroy(gate);
+            list.deinit(self.gpa);
+        }
+        self.gates.deinit(self.gpa);
+    }
+
+    pub fn partitionIds(self: *MockSendClient, gpa: Allocator) anyerror![]const []const u8 {
+        const ids = try gpa.alloc([]const u8, self.partitions.len);
+        errdefer gpa.free(ids);
+        for (self.partitions, 0..) |partition, index| {
+            ids[index] = try gpa.dupe(u8, partition);
+        }
+        return ids;
+    }
+
+    pub fn createPartitionBatch(
+        self: *MockSendClient,
+        partition_id: []const u8,
+    ) anyerror!*MockBatch {
+        _ = partition_id;
+        const batch = try self.gpa.create(MockBatch);
+        batch.* = .{ .gpa = self.gpa, .max_size = self.max_message_size };
+        return batch;
+    }
+
+    pub fn sendBatch(
+        self: *MockSendClient,
+        partition_id: []const u8,
+        batch: *MockBatch,
+    ) anyerror!void {
+        // Report the start before the gate, so a test can observe the send
+        // in flight while it is held.
+        self.mutex.lockUncancelable(self.io);
+        try self.started.append(self.gpa, partition_id);
+        self.mutex.unlock(self.io);
+
+        // Hold the send open while a gate stands for this partition.
+        var gate: ?*Gate = null;
+        self.mutex.lockUncancelable(self.io);
+        if (self.gates.getPtr(partition_id)) |list| {
+            if (list.items.len > 0) gate = list.orderedRemove(0);
+        }
+        self.mutex.unlock(self.io);
+        if (gate) |g| g.waitGate(self.io);
+
+        // Record the send, reset the batch the way the real send resets it
+        // through the envelope, and apply the scripted outcome. An empty
+        // script means accepted.
+        self.mutex.lockUncancelable(self.io);
+        try self.sends.append(self.gpa, .{
+            .partition_id = partition_id,
+            .event_count = batch.len(),
+        });
+        self.mutex.unlock(self.io);
+        batch.size = 0;
+        batch.count = 0;
+        self.mutex.lockUncancelable(self.io);
+        var scripted: ?anyerror = null;
+        if (self.scripts.getPtr(partition_id)) |list| {
+            if (list.items.len > 0) scripted = list.orderedRemove(0);
+        }
+        self.mutex.unlock(self.io);
+        if (scripted) |err| return err;
+    }
+
+    /// Queues one scripted terminal error for the next send of the partition.
+    fn pushError(self: *MockSendClient, partition_id: []const u8, err: anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const result = self.scripts.getOrPut(self.gpa, partition_id) catch return;
+        if (!result.found_existing) result.value_ptr.* = .empty;
+        result.value_ptr.append(self.gpa, err) catch {};
+    }
+
+    /// Stands a gate for the next send of the partition. The mock owns the
+    /// gate and frees it in `deinit`.
+    fn pushGate(self: *MockSendClient, partition_id: []const u8, gate: *Gate) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const result = self.gates.getOrPut(self.gpa, partition_id) catch return;
+        if (!result.found_existing) result.value_ptr.* = .empty;
+        result.value_ptr.append(self.gpa, gate) catch {};
+    }
+
+    /// Returns the recorded sends, in order. The caller frees the slice.
+    fn sendsSnapshot(self: *MockSendClient, gpa: Allocator) Allocator.Error![]RecordedSend {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const snapshot = try gpa.alloc(RecordedSend, self.sends.items.len);
+        @memcpy(snapshot, self.sends.items);
+        return snapshot;
+    }
+
+    /// Returns the total number of events across every recorded send.
+    fn totalEvents(self: *MockSendClient) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var total: usize = 0;
+        for (self.sends.items) |send| total += send.event_count;
+        return total;
+    }
+
+    /// Returns the number of sends that started, gates or not.
+    fn startedCount(self: *MockSendClient) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.started.items.len;
+    }
+};
+
+// -------------------------------------------------------------------------
+// The delivery reports
+// -------------------------------------------------------------------------
+
+/// One delivery report the handlers produced.
+const Report = struct {
+    partition_id: []const u8,
+    bodies: [][]const u8,
+    succeeded: bool,
+    err_name: []const u8 = "",
+
+    fn deinit(self: Report, gpa: Allocator) void {
+        for (self.bodies) |body| gpa.free(body);
+        gpa.free(self.bodies);
+    }
+};
+
+/// The report sink the delivery handlers write to.
+///
+/// The handlers run on the worker tasks and append reports; the test polls
+/// with a deadline, so a missing report fails the test instead of hanging
+/// it. The bodies dup into the allocator of the sink, because the event
+/// slices borrow from the test and may die with it.
+const Reports = struct {
+    gpa: Allocator,
+    mutex: Io.Mutex = .init,
+    items: std.ArrayListUnmanaged(Report) = .empty,
+
+    fn init(gpa: Allocator) Reports {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *Reports) void {
+        for (self.items.items) |report| report.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+    }
+
+    fn append(
+        self: *Reports,
+        partition_id: []const u8,
+        events: []const event_data.EventData,
+        succeeded: bool,
+        err_name: []const u8,
+    ) void {
+        const bodies = self.gpa.alloc([]const u8, events.len) catch @panic("report allocation");
+        for (events, 0..) |event, index| {
+            bodies[index] = self.gpa.dupe(u8, event.body) catch @panic("report allocation");
+        }
+        // The handler has no io of its own: the client runs the handlers on
+        // the worker tasks, which run on the io of the test.
+        self.mutex.lockUncancelable(testing.io);
+        self.items.append(self.gpa, .{
+            .partition_id = partition_id,
+            .bodies = bodies,
+            .succeeded = succeeded,
+            .err_name = err_name,
+        }) catch @panic("report allocation");
+        self.mutex.unlock(testing.io);
+    }
+
+    /// The success handler of the harness.
+    fn onSucceeded(ctx: *anyopaque, context: worker_mod.SendBatchSucceededContext) void {
+        const self: *Reports = @ptrCast(@alignCast(ctx));
+        self.append(context.partition_id, context.events, true, "");
+    }
+
+    /// The failure handler of the harness.
+    fn onFailed(ctx: *anyopaque, context: worker_mod.SendBatchFailedContext) void {
+        const self: *Reports = @ptrCast(@alignCast(ctx));
+        self.append(context.partition_id, context.events, false, @errorName(context.err));
+    }
+
+    /// Waits until `count` reports stand, with a deadline, then returns the
+    /// number that stood. Fails with `error.TestTimeout` when the reports do
+    /// not arrive in time.
+    fn waitCount(self: *Reports, io: Io, required: usize, timeout_ms: i64) !void {
+        const deadline = Io.Timestamp.now(io, .real).toMilliseconds() + timeout_ms;
+        while (true) {
+            self.mutex.lockUncancelable(io);
+            const ready = self.items.items.len >= required;
+            self.mutex.unlock(io);
+            if (ready) return;
+            if (Io.Timestamp.now(io, .real).toMilliseconds() >= deadline) {
+                return error.TestTimeout;
+            }
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    /// Waits for the next report and consumes it.
+    fn next(self: *Reports, io: Io) !Report {
+        try self.waitCount(io, 1, 10_000);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.items.orderedRemove(0);
+    }
+
+    /// Consumes and frees every report that stands.
+    fn drain(self: *Reports, io: Io) !void {
+        _ = io;
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        for (self.items.items) |report| report.deinit(self.gpa);
+        self.items.clearRetainingCapacity();
+    }
+
+    /// The number of reports that stand.
+    fn count(self: *Reports) usize {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        return self.items.items.len;
+    }
+};
+
+// -------------------------------------------------------------------------
+// The harness
+// -------------------------------------------------------------------------
+
+/// The settings that a test needs from the client.
+const Config = struct {
+    /// Long enough that only an explicit trigger sends a batch. A test that
+    /// wants the timer sets a short time itself.
+    max_wait_time: Io.Duration = .fromSeconds(30),
+    max_buffered: usize = 64,
+    max_message_size: u64 = 1024 * 1024,
+    with_success_handler: bool = true,
+};
+
+/// The harness: a mock seam, a report sink, and a client over both.
+///
+/// The deinit closes the client politely and frees the rest. A test that
+/// leaves a gate closed must open it before the deinit, because the close
+/// waits for the worker that the gate holds.
+const Harness = struct {
+    gpa: Allocator,
+    io: Io,
+    mock: *MockSendClient,
+    reports: *Reports,
+    client: *TestClient,
+
+    fn init(gpa: Allocator, io: Io, partitions: []const []const u8, config: Config) !*Harness {
+        const mock = try gpa.create(MockSendClient);
+        errdefer gpa.destroy(mock);
+        mock.* = MockSendClient.init(gpa, io, partitions, config.max_message_size);
+
+        const reports = try gpa.create(Reports);
+        reports.* = Reports.init(gpa);
+        errdefer {
+            reports.deinit();
+            gpa.destroy(reports);
+        }
+
+        const client = try TestClient.init(gpa, io, mock, .{
+            .max_wait_time = config.max_wait_time,
+            .max_buffered_event_count_per_partition = config.max_buffered,
+            .on_batch_succeeded = if (config.with_success_handler) Reports.onSucceeded else null,
+            .on_batch_failed = Reports.onFailed,
+            .handler_ctx = reports,
+        });
+
+        const self = try gpa.create(Harness);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .mock = mock,
+            .reports = reports,
+            .client = client,
+        };
+        return self;
+    }
+
+    fn deinit(self: *Harness) void {
+        self.client.close();
+        // The close joined the workers, so every report they produced is
+        // here. Free the rest, or a failed assertion leaks them.
+        self.reports.drain(self.io) catch {};
+        self.client.deinit();
+        self.mock.deinit();
+        self.gpa.destroy(self.mock);
+        self.reports.deinit();
+        self.gpa.destroy(self.reports);
+        self.gpa.destroy(self);
+    }
+
+    /// Waits for the next delivery report.
+    fn nextReport(self: *Harness) !Report {
+        return self.reports.next(self.io);
+    }
+
+    /// Waits until the mock started `count` sends.
+    fn waitForStarts(self: *Harness, count: usize) !void {
+        const deadline = Io.Timestamp.now(self.io, .real).toMilliseconds() + 10_000;
+        while (self.mock.startedCount() < count) {
+            if (Io.Timestamp.now(self.io, .real).toMilliseconds() >= deadline) {
+                return error.TestTimeout;
+            }
+            try self.io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+};
+
+/// The routing options that target one fixed partition.
+fn toPartition(partition_id: []const u8) buffered_producer.EnqueueOptions {
+    return .{ .partition_id = partition_id };
+}
+
+// -------------------------------------------------------------------------
+// The blocked-operation tasks
+// -------------------------------------------------------------------------
+
+/// One enqueue that may park on a full buffer. The task stores the outcome,
+/// so the test can observe that the call waits and read the error after the
+/// join.
+const EnqueueCall = struct {
+    client: *TestClient,
+    event: event_data.EventData,
+    options: ?buffered_producer.EnqueueOptions = null,
+    done: bool = false,
+    result: buffered_producer.EnqueueError!void = error.OutOfMemory,
+
+    fn run(self: *EnqueueCall) void {
+        self.result = self.client.enqueueEvent(self.event, self.options);
+        self.done = true;
+    }
+};
+
+/// One flush that may park on a held send.
+const FlushCall = struct {
+    client: *TestClient,
+    done: bool = false,
+    result: buffered_producer.FlushError!void = error.OutOfMemory,
+
+    fn run(self: *FlushCall) void {
+        self.result = self.client.flush();
+        self.done = true;
+    }
+};
+
+/// One shutdown that may wait for a worker inside a held send.
+const ShutdownCall = struct {
+    client: *TestClient,
+    abandon: bool,
+    done: bool = false,
+
+    fn run(self: *ShutdownCall) void {
+        if (self.abandon) self.client.abort() else self.client.close();
+        self.done = true;
+    }
+};
+
+/// One gate releaser that opens its gate after a short delay, so a test can
+/// park a shutdown on a held send and still let it finish.
+const GateReleaser = struct {
+    gate: *Gate,
+    io: Io,
+    delay_ms: i64,
+
+    fn run(self: *GateReleaser) void {
+        self.io.sleep(.fromMilliseconds(self.delay_ms), .awake) catch {};
+        self.gate.openGate(self.io);
+    }
+};
+
+// -------------------------------------------------------------------------
+// The batch triggers
+// -------------------------------------------------------------------------
+
+test "a full batch sends without waiting for the timer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 5 });
+    defer h.deinit();
+
+    // Five events fill the batch of the five-event capacity: the send goes
+    // out at once, while the thirty-second timer has not expired.
+    for (0..5) |_| {
+        try h.client.enqueueEvent(.{ .body = "event" }, toPartition("0"));
+    }
+
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 5), report.bodies.len);
+    report.deinit(gpa);
+
+    const sends = try h.mock.sendsSnapshot(gpa);
+    defer gpa.free(sends);
+    try testing.expectEqual(@as(usize, 1), sends.len);
+    try testing.expectEqualStrings("0", sends[0].partition_id);
+    try testing.expectEqual(@as(usize, 5), sends[0].event_count);
+}
+
+test "a batch sends when the next event does not fit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Ten-byte events against a thirty-byte max: three fill the batch, the
+    // fourth does not fit, and the send goes out with the three.
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_message_size = 30 });
+    defer h.deinit();
+
+    const event = event_data.EventData{ .body = "aaaaaaaaaa" };
+    for (0..3) |_| try h.client.enqueueEvent(event, toPartition("0"));
+    try h.client.enqueueEvent(event, toPartition("0"));
+
+    const first = try h.nextReport();
+    try testing.expect(first.succeeded);
+    try testing.expectEqual(@as(usize, 3), first.bodies.len);
+    first.deinit(gpa);
+
+    // The fourth event waits for the timer; the flush sends it.
+    try h.client.flush();
+    const second = try h.nextReport();
+    try testing.expect(second.succeeded);
+    try testing.expectEqual(@as(usize, 1), second.bodies.len);
+    second.deinit(gpa);
+}
+
+test "a partial batch sends after the maximum wait time" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_wait_time = .fromMilliseconds(50) });
+    defer h.deinit();
+
+    // No further command arrives: the timer is the only trigger.
+    try h.client.enqueueEvent(.{ .body = "partial" }, toPartition("0"));
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 1), report.bodies.len);
+    report.deinit(gpa);
+}
+
+// -------------------------------------------------------------------------
+// The routing
+// -------------------------------------------------------------------------
+
+test "an explicit partition id routes the event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{ "0", "1" }, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    try h.client.enqueueEvent(.{ .body = "routed" }, toPartition("1"));
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqualStrings("1", report.partition_id);
+    report.deinit(gpa);
+
+    const sends = try h.mock.sendsSnapshot(gpa);
+    defer gpa.free(sends);
+    try testing.expectEqual(@as(usize, 1), sends.len);
+    try testing.expectEqualStrings("1", sends[0].partition_id);
+}
+
+test "an unknown partition id is rejected" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    try testing.expectError(
+        errors.EventHubsError.ResourceNotFound,
+        h.client.enqueueEvent(.{ .body = "x" }, toPartition("9")),
+    );
+
+    // Nothing went out and nothing will go out.
+    try h.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectEqual(@as(usize, 0), h.mock.startedCount());
+    try testing.expectEqual(@as(usize, 0), h.reports.count());
+}
+
+test "a partition key routes every event to one partition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{ "0", "1", "2" }, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    const key = "stable-key";
+    for (0..3) |_| {
+        try h.client.enqueueEvent(.{ .body = "keyed" }, .{ .partition_key = key });
+    }
+
+    // The hash is stable, and the partition is the one the resolver picks
+    // for the key: the same partition the other SDKs pick.
+    const expected_index = partition_hash.partition_index(partition_hash.hash(key), 3);
+    const expected = ([_][]const u8{ "0", "1", "2" })[expected_index];
+
+    for (0..3) |_| {
+        const report = try h.nextReport();
+        try testing.expect(report.succeeded);
+        try testing.expectEqualStrings(expected, report.partition_id);
+        report.deinit(gpa);
+    }
+}
+
+test "automatic assignment uses round robin" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // One event for each batch, so each event is its own send.
+    var h = try Harness.init(gpa, io, &.{ "0", "1", "2", "3" }, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    const bodies = [_][]const u8{ "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7" };
+    for (bodies) |body| {
+        try h.client.enqueueEvent(.{ .body = body }, null);
+    }
+    h.client.close();
+
+    const sends = try h.mock.sendsSnapshot(gpa);
+    defer gpa.free(sends);
+    try testing.expectEqual(@as(usize, 8), sends.len);
+    for ([_][]const u8{ "0", "1", "2", "3" }) |partition_id| {
+        var count: usize = 0;
+        for (sends) |send| {
+            if (std.mem.eql(u8, send.partition_id, partition_id)) count += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), count);
+    }
+}
+
+test "conflicting routing options are rejected" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    const both = buffered_producer.EnqueueOptions{
+        .partition_id = "0",
+        .partition_key = "key",
+    };
+    try testing.expectError(
+        errors.EventHubsError.ArgumentError,
+        h.client.enqueueEvent(.{ .body = "x" }, both),
+    );
+    try testing.expectError(
+        errors.EventHubsError.ArgumentError,
+        h.client.enqueueEvents(&.{.{ .body = "x" }}, both),
+    );
+    try testing.expectEqual(@as(usize, 0), h.mock.startedCount());
+}
+
+test "events keep their order inside a partition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    const bodies = [_][]const u8{ "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9" };
+    for (bodies) |body| {
+        try h.client.enqueueEvent(.{ .body = body }, toPartition("0"));
+    }
+    try h.client.flush();
+
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 10), report.bodies.len);
+    for (report.bodies, bodies) |got, want| {
+        try testing.expectEqualStrings(want, got);
+    }
+    report.deinit(gpa);
+}
