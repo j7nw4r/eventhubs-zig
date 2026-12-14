@@ -1119,3 +1119,388 @@ test "a fast terminal outcome does not wrap the buffered counts" {
     try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
     try testing.expectEqual(@as(usize, 0), h.client.bufferedEventCount("0"));
 }
+
+// -------------------------------------------------------------------------
+// The handlers that enqueue again
+// -------------------------------------------------------------------------
+
+/// The context of the failure handler that re-enqueues once.
+const RetryContext = struct {
+    client: *TestClient = undefined,
+    retried: std.atomic.Value(usize) = .init(0),
+    /// True once the handler's own enqueue landed, so the test can flush
+    /// after it deterministically.
+    enqueued: std.atomic.Value(bool) = .init(false),
+};
+
+/// The failure handler of the re-entrancy test: the first failure enqueues
+/// one event again, on the same partition.
+fn onFailedRetry(ctx: *anyopaque, context: worker_mod.SendBatchFailedContext) void {
+    const self: *RetryContext = @ptrCast(@alignCast(ctx));
+    if (self.retried.fetchAdd(1, .acq_rel) > 0) return;
+    _ = context;
+    self.client.enqueueEvent(.{ .body = "small" }, toPartition("0")) catch {};
+    self.enqueued.store(true, .release);
+}
+
+test "a failure handler can enqueue again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The small max makes the oversized event fail, and the one-event
+    // capacity sends the re-enqueued event at once.
+    const mock = try gpa.create(MockSendClient);
+    mock.* = MockSendClient.init(gpa, io, &.{"0"}, 200);
+    const retry_ctx = try gpa.create(RetryContext);
+    retry_ctx.* = .{};
+    const client = try TestClient.init(gpa, io, mock, .{
+        .max_buffered_event_count_per_partition = 1,
+        .on_batch_failed = onFailedRetry,
+        .handler_ctx = retry_ctx,
+    });
+    // The handler runs only after the enqueue below, so the client pointer
+    // is in place before any handler can read it.
+    retry_ctx.client = client;
+    defer {
+        client.deinit();
+        gpa.destroy(retry_ctx);
+        mock.deinit();
+        gpa.destroy(mock);
+    }
+
+    var big_buf: [4096]u8 = undefined;
+    @memset(&big_buf, 'x');
+    try client.enqueueEvent(.{ .body = big_buf[0..] }, toPartition("0"));
+
+    // The failure handler re-enqueues "small". The flush must complete: the
+    // handler did not deadlock with the worker, because the capacity went
+    // back before the handler ran.
+    const deadline = Io.Timestamp.now(io, .real).toMilliseconds() + 10_000;
+    while (!retry_ctx.enqueued.load(.acquire)) {
+        try testing.expect(
+            Io.Timestamp.now(io, .real).toMilliseconds() < deadline,
+        );
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try client.flush();
+    try testing.expectEqual(@as(usize, 1), mock.totalEvents());
+    client.close();
+}
+
+/// The context of the success handler that enqueues once, after the send
+/// settled.
+const SuccessRetryContext = struct {
+    client: *TestClient = undefined,
+    retried: std.atomic.Value(usize) = .init(0),
+    enqueued: std.atomic.Value(bool) = .init(false),
+};
+
+/// The success handler of the re-entrancy test: the first success enqueues
+/// one event again.
+fn onSucceededRetry(ctx: *anyopaque, context: worker_mod.SendBatchSucceededContext) void {
+    const self: *SuccessRetryContext = @ptrCast(@alignCast(ctx));
+    _ = context;
+    if (self.retried.fetchAdd(1, .acq_rel) > 0) return;
+    self.client.enqueueEvent(.{ .body = "second" }, toPartition("0")) catch {};
+    self.enqueued.store(true, .release);
+}
+
+test "a success handler can enqueue again after a send settles" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const mock = try gpa.create(MockSendClient);
+    mock.* = MockSendClient.init(gpa, io, &.{"0"}, 1024 * 1024);
+    const retry_ctx = try gpa.create(SuccessRetryContext);
+    retry_ctx.* = .{};
+    const client = try TestClient.init(gpa, io, mock, .{
+        .max_buffered_event_count_per_partition = 1,
+        .on_batch_succeeded = onSucceededRetry,
+        .on_batch_failed = Reports.onFailed,
+        .handler_ctx = retry_ctx,
+    });
+    retry_ctx.client = client;
+    defer {
+        client.deinit();
+        gpa.destroy(retry_ctx);
+        mock.deinit();
+        gpa.destroy(mock);
+    }
+
+    // The one-event capacity sends "first" at once; the success handler
+    // enqueues "second", which sends at once too.
+    try client.enqueueEvent(.{ .body = "first" }, toPartition("0"));
+
+    const deadline = Io.Timestamp.now(io, .real).toMilliseconds() + 10_000;
+    while (!retry_ctx.enqueued.load(.acquire)) {
+        try testing.expect(
+            Io.Timestamp.now(io, .real).toMilliseconds() < deadline,
+        );
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try client.flush();
+    try testing.expectEqual(@as(usize, 2), mock.totalEvents());
+    client.close();
+}
+
+// -------------------------------------------------------------------------
+// The handler isolation
+// -------------------------------------------------------------------------
+
+/// The context of the slow handler: the success handler of partition "0"
+/// parks on the gate before it reports, and partition "1" must not wait.
+const SlowContext = struct {
+    reports: *Reports,
+    gate: *Gate,
+};
+
+fn onSucceededSlow(ctx: *anyopaque, context: worker_mod.SendBatchSucceededContext) void {
+    const self: *SlowContext = @ptrCast(@alignCast(ctx));
+    if (std.mem.eql(u8, context.partition_id, "0")) {
+        self.gate.waitGate(testing.io);
+    }
+    self.reports.append(context.partition_id, context.events, true, "");
+}
+
+fn onFailedSlow(ctx: *anyopaque, context: worker_mod.SendBatchFailedContext) void {
+    const self: *SlowContext = @ptrCast(@alignCast(ctx));
+    self.reports.append(context.partition_id, context.events, false, @errorName(context.err));
+}
+
+test "a slow handler delays only its own partition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const mock = try gpa.create(MockSendClient);
+    mock.* = MockSendClient.init(gpa, io, &.{ "0", "1" }, 1024 * 1024);
+    const reports = try gpa.create(Reports);
+    reports.* = Reports.init(gpa);
+    const gate = try newGate(gpa);
+    const slow_ctx = try gpa.create(SlowContext);
+    slow_ctx.* = .{ .reports = reports, .gate = gate };
+    const client = try TestClient.init(gpa, io, mock, .{
+        .max_buffered_event_count_per_partition = 1,
+        .on_batch_succeeded = onSucceededSlow,
+        .on_batch_failed = onFailedSlow,
+        .handler_ctx = slow_ctx,
+    });
+    defer {
+        client.close();
+        client.deinit();
+        gpa.destroy(slow_ctx);
+        gpa.destroy(gate);
+        reports.deinit();
+        gpa.destroy(reports);
+        mock.deinit();
+        gpa.destroy(mock);
+    }
+
+    // The one-event capacity sends both events at once. The success handler
+    // of partition "0" parks on the gate; the report of partition "1" must
+    // still arrive first.
+    try client.enqueueEvent(.{ .body = "a" }, toPartition("0"));
+    try client.enqueueEvent(.{ .body = "b" }, toPartition("1"));
+
+    const first = try reports.next(io);
+    try testing.expectEqualStrings("1", first.partition_id);
+    try testing.expectEqualStrings("b", first.bodies[0]);
+    first.deinit(gpa);
+
+    // The gate opens: the parked handler reports, and partition "0" follows.
+    gate.openGate(io);
+    const second = try reports.next(io);
+    try testing.expectEqualStrings("0", second.partition_id);
+    try testing.expectEqualStrings("a", second.bodies[0]);
+    second.deinit(gpa);
+}
+
+// -------------------------------------------------------------------------
+// The single in-flight send
+// -------------------------------------------------------------------------
+
+test "only one send is in flight for a partition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    const gate = try newGate(gpa);
+    h.mock.pushGate("0", gate);
+
+    // Five events sit in the batch; the first flush triggers the send, and
+    // the gate holds it.
+    for (0..5) |_| {
+        try h.client.enqueueEvent(.{ .body = "e" }, toPartition("0"));
+    }
+    var first = FlushCall{ .client = h.client };
+    var first_future = try io.concurrent(FlushCall.run, .{&first});
+    try h.waitForStarts(1);
+
+    // Three more events and a second flush: the worker is inside the held
+    // send, so no second send starts while the gate stands.
+    for (0..3) |_| {
+        try h.client.enqueueEvent(.{ .body = "e" }, toPartition("0"));
+    }
+    var second = FlushCall{ .client = h.client };
+    var second_future = try io.concurrent(FlushCall.run, .{&second});
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try testing.expectEqual(@as(usize, 1), h.mock.startedCount());
+    try testing.expect(!second.done.load(.acquire));
+
+    gate.openGate(io);
+    first_future.await(io);
+    second_future.await(io);
+    try first.result;
+    try second.result;
+    try testing.expectEqual(@as(usize, 8), h.mock.totalEvents());
+}
+
+// -------------------------------------------------------------------------
+// The concurrent enqueues
+// -------------------------------------------------------------------------
+
+/// One enqueue task of the concurrency test: 25 events without routing
+/// options, so the client spreads them round robin.
+const ConcurrentEnqueueTask = struct {
+    client: *TestClient,
+    gpa: Allocator,
+    task_index: usize,
+    bodies: [][]const u8 = &.{},
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConcurrentEnqueueTask) void {
+        const list = self.gpa.alloc([]const u8, 25) catch {
+            self.failed.store(true, .release);
+            return;
+        };
+        for (0..25) |event_index| {
+            list[event_index] = std.fmt.allocPrint(
+                self.gpa,
+                "t{d}-e{d}",
+                .{ self.task_index, event_index },
+            ) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+        self.bodies = list;
+        for (list) |body| {
+            self.client.enqueueEvent(.{ .body = body }, null) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+    }
+};
+
+test "concurrent enqueues do not lose or repeat events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{ "0", "1", "2", "3" }, .{});
+    defer h.deinit();
+
+    var tasks: [4]ConcurrentEnqueueTask = undefined;
+    var futures: [4]Io.Future(void) = undefined;
+    for (&tasks, 0..) |*task, task_index| {
+        task.* = .{ .client = h.client, .gpa = gpa, .task_index = task_index };
+        futures[task_index] = try io.concurrent(ConcurrentEnqueueTask.run, .{task});
+    }
+    for (&futures) |*future| future.await(io);
+    for (tasks) |task| {
+        try testing.expect(!task.failed.load(.acquire));
+    }
+
+    // The close drains every batch, so all 100 events reach the service.
+    h.client.close();
+    try testing.expectEqual(@as(usize, 100), h.mock.totalEvents());
+
+    // Every report is a success, and the 100 delivered bodies are exactly
+    // the 100 expected bodies: none lost, none repeated.
+    var expected: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (expected.items) |body| gpa.free(body);
+        expected.deinit(gpa);
+    }
+    for (0..4) |task_index| {
+        for (0..25) |event_index| {
+            const body = try std.fmt.allocPrint(gpa, "t{d}-e{d}", .{ task_index, event_index });
+            try expected.append(gpa, body);
+        }
+    }
+    var used = try gpa.alloc(bool, expected.items.len);
+    defer gpa.free(used);
+    @memset(used, false);
+
+    var delivered: usize = 0;
+    while (h.reports.count() > 0) {
+        const report = try h.reports.next(io);
+        try testing.expect(report.succeeded);
+        for (report.bodies) |body| {
+            delivered += 1;
+            for (expected.items, 0..) |want, index| {
+                if (!used[index] and std.mem.eql(u8, want, body)) {
+                    used[index] = true;
+                    break;
+                }
+            }
+        }
+        report.deinit(gpa);
+    }
+    try testing.expectEqual(@as(usize, 100), delivered);
+    for (used) |was_used| {
+        try testing.expect(was_used);
+    }
+
+    // The task bodies outlive the close, so free them last.
+    for (tasks) |task| {
+        for (task.bodies) |body| gpa.free(body);
+        gpa.free(task.bodies);
+    }
+}
+
+// -------------------------------------------------------------------------
+// The drop and the defaults
+// -------------------------------------------------------------------------
+
+test "dropping the client cancels background work" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Build the client directly: the test drops it without a close, and the
+    // deinit must abandon the buffered event and join the worker.
+    const mock = try gpa.create(MockSendClient);
+    mock.* = MockSendClient.init(gpa, io, &.{ "0", "1" }, 1024 * 1024);
+    const reports = try gpa.create(Reports);
+    reports.* = Reports.init(gpa);
+    const client = try TestClient.init(gpa, io, mock, .{
+        .on_batch_failed = Reports.onFailed,
+        .handler_ctx = reports,
+    });
+
+    try client.enqueueEvent(.{ .body = "a" }, toPartition("0"));
+    client.deinit();
+
+    try testing.expectEqual(@as(usize, 0), mock.startedCount());
+    try testing.expectEqual(@as(usize, 0), reports.count());
+    reports.deinit();
+    gpa.destroy(reports);
+    mock.deinit();
+    gpa.destroy(mock);
+}
+
+test "the defaults match the other azure sdks" {
+    try testing.expectEqual(
+        Io.Duration.fromSeconds(1),
+        buffered_producer.default_max_wait_time,
+    );
+    try testing.expectEqual(
+        @as(usize, 1500),
+        buffered_producer.default_max_buffered_event_count_per_partition,
+    );
+    const options = buffered_producer.Options{
+        .on_batch_failed = Reports.onFailed,
+        .handler_ctx = undefined,
+    };
+    try testing.expectEqual(Io.Duration.fromSeconds(1), options.max_wait_time);
+    try testing.expectEqual(
+        @as(usize, 1500),
+        options.max_buffered_event_count_per_partition,
+    );
+    try testing.expect(options.on_batch_succeeded == null);
+}
