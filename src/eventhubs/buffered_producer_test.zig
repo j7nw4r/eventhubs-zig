@@ -76,6 +76,13 @@ const RecordedSend = struct {
     event_count: usize,
 };
 
+/// Builds an initialized gate. The test owns it until the mock takes it.
+fn newGate(gpa: Allocator) !*Gate {
+    const gate = try gpa.create(Gate);
+    gate.* = .{};
+    return gate;
+}
+
 /// A gate holds one send of the mock open until the test opens it.
 const Gate = struct {
     mutex: Io.Mutex = .init,
@@ -113,6 +120,9 @@ const MockSendClient = struct {
     sends: std.ArrayListUnmanaged(RecordedSend) = .empty,
     scripts: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(anyerror)) = .{},
     gates: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(*Gate)) = .{},
+    /// Every gate the mock owns, created or consumed. The deinit frees them
+    /// all, so a test never frees a gate the worker might still reference.
+    owned_gates: std.ArrayListUnmanaged(*Gate) = .empty,
 
     fn init(
         gpa: Allocator,
@@ -135,11 +145,10 @@ const MockSendClient = struct {
         while (scripts.next()) |list| list.deinit(self.gpa);
         self.scripts.deinit(self.gpa);
         var gates = self.gates.valueIterator();
-        while (gates.next()) |list| {
-            for (list.items) |gate| self.gpa.destroy(gate);
-            list.deinit(self.gpa);
-        }
+        while (gates.next()) |list| list.deinit(self.gpa);
         self.gates.deinit(self.gpa);
+        for (self.owned_gates.items) |gate| self.gpa.destroy(gate);
+        self.owned_gates.deinit(self.gpa);
     }
 
     pub fn partitionIds(self: *MockSendClient, gpa: Allocator) anyerror![]const []const u8 {
@@ -215,6 +224,7 @@ const MockSendClient = struct {
     fn pushGate(self: *MockSendClient, partition_id: []const u8, gate: *Gate) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.owned_gates.append(self.gpa, gate) catch {};
         const result = self.gates.getOrPut(self.gpa, partition_id) catch return;
         if (!result.found_existing) result.value_ptr.* = .empty;
         result.value_ptr.append(self.gpa, gate) catch {};
@@ -463,24 +473,24 @@ const EnqueueCall = struct {
     client: *TestClient,
     event: event_data.EventData,
     options: ?buffered_producer.EnqueueOptions = null,
-    done: bool = false,
-    result: buffered_producer.EnqueueError!void = error.OutOfMemory,
+    done: std.atomic.Value(bool) = .init(false),
+    result: TestClient.EnqueueError!void = error.OutOfMemory,
 
     fn run(self: *EnqueueCall) void {
         self.result = self.client.enqueueEvent(self.event, self.options);
-        self.done = true;
+        self.done.store(true, .release);
     }
 };
 
 /// One flush that may park on a held send.
 const FlushCall = struct {
     client: *TestClient,
-    done: bool = false,
-    result: buffered_producer.FlushError!void = error.OutOfMemory,
+    done: std.atomic.Value(bool) = .init(false),
+    result: TestClient.FlushError!void = error.OutOfMemory,
 
     fn run(self: *FlushCall) void {
         self.result = self.client.flush();
-        self.done = true;
+        self.done.store(true, .release);
     }
 };
 
@@ -488,11 +498,11 @@ const FlushCall = struct {
 const ShutdownCall = struct {
     client: *TestClient,
     abandon: bool,
-    done: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *ShutdownCall) void {
         if (self.abandon) self.client.abort() else self.client.close();
-        self.done = true;
+        self.done.store(true, .release);
     }
 };
 
@@ -704,4 +714,408 @@ test "events keep their order inside a partition" {
         try testing.expectEqualStrings(want, got);
     }
     report.deinit(gpa);
+}
+
+// -------------------------------------------------------------------------
+// The backpressure of the full buffer
+// -------------------------------------------------------------------------
+
+test "a full buffer applies backpressure and abort fails the wait" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // One permit: the first event holds it while the worker's send stands
+    // behind the gate, so the next enqueue parks on the capacity wait.
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    const gate = try newGate(gpa);
+    h.mock.pushGate("0", gate);
+    try h.client.enqueueEvent(.{ .body = "first" }, toPartition("0"));
+    try h.waitForStarts(1);
+
+    // The enqueue parks: the buffer holds one event, and the worker cannot
+    // return the permit while the gate holds the send.
+    var blocked = EnqueueCall{
+        .client = h.client,
+        .event = .{ .body = "blocked" },
+        .options = toPartition("0"),
+    };
+    var blocked_future = try io.concurrent(EnqueueCall.run, .{&blocked});
+
+    // Give the enqueue time to park, then abort. The shutdown fails the
+    // parked wait at once and waits for the worker, so a releaser task
+    // opens the gate and lets the held send finish.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!blocked.done.load(.acquire));
+
+    var releaser = GateReleaser{ .gate = gate, .io = io, .delay_ms = 30 };
+    var releaser_future = try io.concurrent(GateReleaser.run, .{&releaser});
+    var shutdown = ShutdownCall{ .client = h.client, .abandon = true };
+    var shutdown_future = try io.concurrent(ShutdownCall.run, .{&shutdown});
+    shutdown_future.await(io);
+    releaser_future.await(io);
+    blocked_future.await(io);
+
+    // The parked enqueue failed with the closed error, and the counts agree
+    // with the abandoned events: zero.
+    try testing.expectError(errors.EventHubsError.ClientClosed, blocked.result);
+    try testing.expect(shutdown.done.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+    try testing.expectEqual(@as(usize, 0), h.client.bufferedEventCount("0"));
+}
+
+test "a waiting enqueue resumes when space appears" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    const gate = try newGate(gpa);
+    h.mock.pushGate("0", gate);
+    try h.client.enqueueEvent(.{ .body = "first" }, toPartition("0"));
+    try h.waitForStarts(1);
+
+    var waiting = EnqueueCall{
+        .client = h.client,
+        .event = .{ .body = "second" },
+        .options = toPartition("0"),
+    };
+    var waiting_future = try io.concurrent(EnqueueCall.run, .{&waiting});
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!waiting.done.load(.acquire));
+
+    // The gate opens: the send settles, the permit returns, and the parked
+    // enqueue takes it. The one-event capacity sends "second" at once.
+    gate.openGate(io);
+    waiting_future.await(io);
+    try waiting.result;
+
+    for (0..2) |_| {
+        const report = try h.nextReport();
+        try testing.expect(report.succeeded);
+        try testing.expectEqual(@as(usize, 1), report.bodies.len);
+        report.deinit(gpa);
+    }
+}
+
+test "a waiting enqueue fails when the client closes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    const gate = try newGate(gpa);
+    h.mock.pushGate("0", gate);
+    try h.client.enqueueEvent(.{ .body = "first" }, toPartition("0"));
+    try h.waitForStarts(1);
+
+    var blocked = EnqueueCall{
+        .client = h.client,
+        .event = .{ .body = "blocked" },
+        .options = toPartition("0"),
+    };
+    var blocked_future = try io.concurrent(EnqueueCall.run, .{&blocked});
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!blocked.done.load(.acquire));
+
+    // A close fails the parked wait and drains what the client accepted;
+    // the releaser lets the held send finish so the close can join.
+    var releaser = GateReleaser{ .gate = gate, .io = io, .delay_ms = 30 };
+    var releaser_future = try io.concurrent(GateReleaser.run, .{&releaser});
+    var shutdown = ShutdownCall{ .client = h.client, .abandon = false };
+    var shutdown_future = try io.concurrent(ShutdownCall.run, .{&shutdown});
+    shutdown_future.await(io);
+    releaser_future.await(io);
+    blocked_future.await(io);
+
+    try testing.expectError(errors.EventHubsError.ClientClosed, blocked.result);
+}
+
+// -------------------------------------------------------------------------
+// The oversized event
+// -------------------------------------------------------------------------
+
+test "an oversized event produces one failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_message_size = 200 });
+    defer h.deinit();
+
+    var big_buf: [4096]u8 = undefined;
+    @memset(&big_buf, 'x');
+
+    try h.client.enqueueEvent(.{ .body = big_buf[0..] }, toPartition("0"));
+
+    // The oversized event fails on its own: one failure report, and the
+    // event is the one that was too large.
+    const report = try h.nextReport();
+    try testing.expect(!report.succeeded);
+    try testing.expectEqual(@as(usize, 1), report.bodies.len);
+    try testing.expectEqualStrings("MessageSizeExceeded", report.err_name);
+    report.deinit(gpa);
+
+    // The worker stays healthy, so a later event still goes out.
+    try h.client.enqueueEvent(.{ .body = "small" }, toPartition("0"));
+    try h.client.flush();
+    const second = try h.nextReport();
+    try testing.expect(second.succeeded);
+    try testing.expectEqual(@as(usize, 1), second.bodies.len);
+    try testing.expectEqualStrings("small", second.bodies[0]);
+    second.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+}
+
+// -------------------------------------------------------------------------
+// The terminal failure and the healthy worker
+// -------------------------------------------------------------------------
+
+test "a worker keeps serving after a terminal failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    // The scripted error stands in for a terminal send failure: the retry
+    // policy below the seam already ran, so the worker reports one failure
+    // and does not try again.
+    h.mock.pushError("0", TestError.TestFailure);
+    try h.client.enqueueEvent(.{ .body = "lost" }, toPartition("0"));
+
+    const first = try h.nextReport();
+    try testing.expect(!first.succeeded);
+    try testing.expectEqualStrings("TestFailure", first.err_name);
+    try testing.expectEqual(@as(usize, 1), first.bodies.len);
+    first.deinit(gpa);
+
+    // The worker stays healthy: the next events go out, one per send.
+    const bodies = [_][]const u8{ "after0", "after1", "after2" };
+    for (bodies) |body| {
+        try h.client.enqueueEvent(.{ .body = body }, toPartition("0"));
+    }
+    h.client.close();
+
+    for (bodies) |want| {
+        const report = try h.nextReport();
+        try testing.expect(report.succeeded);
+        try testing.expectEqual(@as(usize, 1), report.bodies.len);
+        try testing.expectEqualStrings(want, report.bodies[0]);
+        report.deinit(gpa);
+    }
+
+    const sends = try h.mock.sendsSnapshot(gpa);
+    defer gpa.free(sends);
+    try testing.expectEqual(@as(usize, 4), sends.len);
+}
+
+test "a successful batch produces one success report" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{ .max_buffered = 1 });
+    defer h.deinit();
+
+    try h.client.enqueueEvent(.{ .body = "only" }, toPartition("0"));
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 1), report.bodies.len);
+    report.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+    // No failure report stands.
+    try h.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expectEqual(@as(usize, 0), h.reports.count());
+}
+
+// -------------------------------------------------------------------------
+// The flush barrier
+// -------------------------------------------------------------------------
+
+test "flush waits for events accepted before the barrier" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    const gate = try newGate(gpa);
+    h.mock.pushGate("0", gate);
+    try h.client.enqueueEvent(.{ .body = "before" }, toPartition("0"));
+
+    // The flush is the trigger for the send, and the gate holds it: the
+    // flush parks on the barrier until the send settles.
+    var flush = FlushCall{ .client = h.client };
+    var flush_future = try io.concurrent(FlushCall.run, .{&flush});
+    try h.waitForStarts(1);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!flush.done.load(.acquire));
+
+    gate.openGate(io);
+    flush_future.await(io);
+    try flush.result;
+
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqualStrings("before", report.bodies[0]);
+    report.deinit(gpa);
+}
+
+test "events after the barrier do not delay the flush" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The thirty-second wait time keeps the second event in the buffer:
+    // only the flush trigger can send it.
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    try h.client.enqueueEvent(.{ .body = "before" }, toPartition("0"));
+
+    var flush = FlushCall{ .client = h.client };
+    var flush_future = try io.concurrent(FlushCall.run, .{&flush});
+    // Give the flush time to put its barrier into the queue, so the second
+    // event sits behind the barrier.
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    try h.client.enqueueEvent(.{ .body = "after" }, toPartition("0"));
+    flush_future.await(io);
+    try flush.result;
+
+    // The flush covered the first event only.
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 1), report.bodies.len);
+    try testing.expectEqualStrings("before", report.bodies[0]);
+    report.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), h.client.totalBufferedEventCount());
+}
+
+test "concurrent flush calls both complete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    try h.client.enqueueEvent(.{ .body = "one" }, toPartition("0"));
+
+    var first = FlushCall{ .client = h.client };
+    var second = FlushCall{ .client = h.client };
+    var first_future = try io.concurrent(FlushCall.run, .{&first});
+    var second_future = try io.concurrent(FlushCall.run, .{&second});
+    first_future.await(io);
+    second_future.await(io);
+    try first.result;
+    try second.result;
+}
+
+// -------------------------------------------------------------------------
+// The close and the abort
+// -------------------------------------------------------------------------
+
+test "graceful close sends buffered events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    const bodies = [_][]const u8{ "e0", "e1", "e2" };
+    for (bodies) |body| {
+        try h.client.enqueueEvent(.{ .body = body }, toPartition("0"));
+    }
+    // The close drains: the worker sends the batch that stands in the
+    // buffer, because no trigger and no timer would send it.
+    h.client.close();
+
+    const report = try h.nextReport();
+    try testing.expect(report.succeeded);
+    try testing.expectEqual(@as(usize, 3), report.bodies.len);
+    report.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+}
+
+test "immediate close abandons buffered events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    for (0..3) |_| {
+        try h.client.enqueueEvent(.{ .body = "x" }, toPartition("0"));
+    }
+    // No trigger and no timer can send the batch before the abort lands,
+    // so nothing goes out and the counts drop to zero.
+    h.client.abort();
+
+    try testing.expectEqual(@as(usize, 0), h.mock.startedCount());
+    try testing.expectEqual(@as(usize, 0), h.reports.count());
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+}
+
+test "closing an idle client completes" {
+    const io = testing.io;
+    var h = try Harness.init(testing.allocator, io, &.{"0"}, .{});
+    defer h.deinit();
+    // The close must not hang on a client that holds nothing.
+    h.client.close();
+}
+
+test "enqueue after close is rejected" {
+    const io = testing.io;
+    var h = try Harness.init(testing.allocator, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    h.client.close();
+    try testing.expectError(
+        errors.EventHubsError.ClientClosed,
+        h.client.enqueueEvent(.{ .body = "x" }, null),
+    );
+}
+
+// -------------------------------------------------------------------------
+// The buffered counts
+// -------------------------------------------------------------------------
+
+test "buffered counts track each partition" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{ "0", "1" }, .{});
+    defer h.deinit();
+
+    try h.client.enqueueEvent(.{ .body = "a" }, toPartition("0"));
+    try h.client.enqueueEvent(.{ .body = "b" }, toPartition("0"));
+    try h.client.enqueueEvent(.{ .body = "c" }, toPartition("1"));
+
+    try testing.expectEqual(@as(usize, 2), h.client.bufferedEventCount("0"));
+    try testing.expectEqual(@as(usize, 1), h.client.bufferedEventCount("1"));
+    try testing.expectEqual(@as(usize, 3), h.client.totalBufferedEventCount());
+    try testing.expectEqual(@as(usize, 0), h.client.bufferedEventCount("9"));
+
+    h.client.close();
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+}
+
+test "a fast terminal outcome does not wrap the buffered counts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var h = try Harness.init(gpa, io, &.{"0"}, .{
+        .max_message_size = 200,
+        .with_success_handler = false,
+    });
+    defer h.deinit();
+
+    var big_buf: [4096]u8 = undefined;
+    @memset(&big_buf, 'x');
+
+    const event_count: usize = 200;
+    for (0..event_count) |_| {
+        try h.client.enqueueEvent(.{ .body = big_buf[0..] }, toPartition("0"));
+        // A wrapped count is astronomically large, and the real count can
+        // never pass the number of events enqueued.
+        try testing.expect(h.client.totalBufferedEventCount() <= event_count);
+    }
+    for (0..event_count) |_| {
+        const report = try h.nextReport();
+        try testing.expect(!report.succeeded);
+        report.deinit(gpa);
+    }
+    h.client.close();
+    try testing.expectEqual(@as(usize, 0), h.client.totalBufferedEventCount());
+    try testing.expectEqual(@as(usize, 0), h.client.bufferedEventCount("0"));
 }
