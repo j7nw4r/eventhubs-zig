@@ -59,6 +59,13 @@ const Io = std.Io;
 /// clients.
 pub const default_max_wait_time: Io.Duration = .fromSeconds(1);
 
+/// Reports that the service accepted a batch of events.
+pub const SendBatchSucceededContext = worker_mod.SendBatchSucceededContext;
+/// Reports that the service did not durably accept a batch of events.
+pub const SendBatchFailedContext = worker_mod.SendBatchFailedContext;
+/// The handlers that a partition worker reports outcomes to.
+pub const DeliveryHandlers = worker_mod.DeliveryHandlers;
+
 /// The default maximum number of events that the client buffers for one
 /// partition. Matches the .NET, Java, JavaScript, and Python clients.
 pub const default_max_buffered_event_count_per_partition: usize = 1500;
