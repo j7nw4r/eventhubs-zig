@@ -1504,3 +1504,86 @@ test "the defaults match the other azure sdks" {
     );
     try testing.expect(options.on_batch_succeeded == null);
 }
+
+// -------------------------------------------------------------------------
+// The partition key annotation and the flush of a closed client
+// -------------------------------------------------------------------------
+
+/// The context of the key-annotation test: the success handler counts the
+/// delivered events whose partition key matches the expected key.
+const KeyCapture = struct {
+    expected: []const u8,
+    matched: std.atomic.Value(usize) = .init(0),
+    seen: std.atomic.Value(usize) = .init(0),
+};
+
+fn onSucceededCaptureKey(ctx: *anyopaque, context: worker_mod.SendBatchSucceededContext) void {
+    const self: *KeyCapture = @ptrCast(@alignCast(ctx));
+    var local_matched: usize = 0;
+    for (context.events) |event| {
+        if (event.partition_key) |key| {
+            if (std.mem.eql(u8, key, self.expected)) local_matched += 1;
+        }
+    }
+    // The matched count lands before the seen count: a reader that observes
+    // the seen count with acquire ordering also observes the matched count.
+    _ = self.matched.fetchAdd(local_matched, .acq_rel);
+    _ = self.seen.fetchAdd(context.events.len, .acq_rel);
+}
+
+fn onFailedCaptureKey(ctx: *anyopaque, context: worker_mod.SendBatchFailedContext) void {
+    _ = ctx;
+    _ = context;
+}
+
+test "the partition key rides on the queued event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const mock = try gpa.create(MockSendClient);
+    mock.* = MockSendClient.init(gpa, io, &.{"0"}, 1024 * 1024);
+    const capture = try gpa.create(KeyCapture);
+    capture.* = .{ .expected = "capture-key" };
+    const client = try TestClient.init(gpa, io, mock, .{
+        .max_buffered_event_count_per_partition = 1,
+        .on_batch_succeeded = onSucceededCaptureKey,
+        .on_batch_failed = onFailedCaptureKey,
+        .handler_ctx = capture,
+    });
+    defer {
+        client.close();
+        client.deinit();
+        gpa.destroy(capture);
+        mock.deinit();
+        gpa.destroy(mock);
+    }
+
+    // The event carries no key of its own; the enqueue option supplies it.
+    // The client copies the option's key onto the event, so the service sees
+    // the x-opt-partition-key annotation and the handler sees the key.
+    try client.enqueueEvent(.{ .body = "keyed" }, .{ .partition_key = "capture-key" });
+
+    const deadline = Io.Timestamp.now(io, .real).toMilliseconds() + 10_000;
+    while (capture.seen.load(.acquire) == 0) {
+        try testing.expect(
+            Io.Timestamp.now(io, .real).toMilliseconds() < deadline,
+        );
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expectEqual(@as(usize, 1), capture.seen.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), capture.matched.load(.acquire));
+}
+
+test "flush after close reports the closed client" {
+    const io = testing.io;
+    var h = try Harness.init(testing.allocator, io, &.{"0"}, .{});
+    defer h.deinit();
+
+    // The close closed the queue. The flush cannot promise delivery of the
+    // events a closed queue may still hold, so it reports the closed client
+    // instead of a false success.
+    h.client.close();
+    try testing.expectError(
+        errors.EventHubsError.ClientClosed,
+        h.client.flush(),
+    );
+}

@@ -383,6 +383,13 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             const index = self.state_map.get(partition_id) orelse return errors.EventHubsError.ResourceNotFound;
             const state = &self.states[index];
 
+            // The routing key is the annotation the service sees, so the
+            // queued event carries it: a plain event with a partition key
+            // would otherwise lose its x-opt-partition-key annotation, and
+            // the handlers would receive an event without the key.
+            var queued_event = event;
+            if (opts.partition_key) |key| queued_event.partition_key = key;
+
             // Take one unit of buffer capacity. The permit travels with the
             // event and returns once the event reaches a terminal outcome. A
             // closing client fails the wait.
@@ -396,9 +403,19 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             // critical section against the shutdown reset.
             state.accounting.lockUncancelable(self.io);
             defer state.accounting.unlock(self.io);
+            // Re-check closed under the accounting lock. The shutdown sets
+            // the flag before it closes the queues and resets the counts only
+            // after the workers join, so an enqueue that passed the fast
+            // check above and paused here returns before it counts: counting
+            // after the reset would let this call's rollback underflow the
+            // count. The permit goes back.
+            if (self.closed.load(.acquire)) {
+                state.capacity.release(self.io, 1);
+                return errors.EventHubsError.ClientClosed;
+            }
             _ = state.buffered.fetchAdd(1, .acq_rel);
             _ = self.total_buffered.?.fetchAdd(1, .acq_rel);
-            state.queue.putOne(self.io, .{ .event = event }) catch |err| switch (err) {
+            state.queue.putOne(self.io, .{ .event = queued_event }) catch |err| switch (err) {
                 // The worker never saw the event, so it never decrements
                 // for it: roll the counts and the permit back.
                 error.Closed => {
@@ -447,7 +464,10 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
         /// event in front of every barrier reaches a terminal outcome, either
         /// a success or a failure. An event that the caller enqueues after
         /// the barrier does not delay the call. A client that abandons its
-        /// events mid-flush fails the call with `error.ClientClosed`.
+        /// events mid-flush fails the call with `error.ClientClosed`, and so
+        /// does a flush that meets a closed queue: the shutdown closes the
+        /// queues before it drains them, so a skipped queue may still hold
+        /// events, and the call cannot promise they were delivered.
         pub fn flush(self: *Self) FlushError!void {
             // Count the live queues first: a closed queue means the worker
             // stopped, and the flush skips it. The count bounds the barrier
@@ -460,14 +480,19 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             defer self.gpa.free(barriers);
 
             var sent: usize = 0;
+            var skipped = false;
             for (self.states) |*state| {
-                if (state.queue.isClosed(self.io)) continue;
+                if (state.queue.isClosed(self.io)) {
+                    skipped = true;
+                    continue;
+                }
                 barriers[sent] = .{};
                 const barrier = &barriers[sent];
                 state.queue.putOne(self.io, .{ .flush = barrier }) catch |err| switch (err) {
                     error.Closed => {
-                        // The queue closed between the peek and the put;
-                        // the flush skips it, like a stopped worker.
+                        // The queue closed between the peek and the put; the
+                        // flush skips it, and a skipped queue reports closed.
+                        skipped = true;
                         continue;
                     },
                     error.OutOfMemory => {
@@ -483,7 +508,7 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             }
 
             const cancelled = self.waitBarriers(barriers[0..sent]);
-            if (cancelled) return errors.EventHubsError.ClientClosed;
+            if (cancelled or skipped) return errors.EventHubsError.ClientClosed;
         }
 
         /// Waits for every barrier and reports whether one was cancelled.
