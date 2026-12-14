@@ -857,6 +857,7 @@ pub const EventDataBatch = struct {
             .message_id = id,
             .content_type = event.content_type,
             .properties = event.properties,
+            .partition_key = event.partition_key,
         });
     }
 };

@@ -59,6 +59,10 @@ pub const batch_message_format = event_data.batch_message_format;
 /// hash places a keyed event on the same partition as the other SDK clients.
 pub const partition_hash = @import("partition_hash.zig");
 
+/// The partition assignment of the buffered producer: round robin and
+/// partition-key routing over the partition list the client read at open.
+pub const partition_resolver = @import("partition_resolver.zig");
+
 /// The data models of the management client: the hub properties and the
 /// partition properties.
 pub const models = @import("models.zig");
@@ -76,6 +80,10 @@ pub const client = @import("client.zig");
 /// design.md step 18.
 pub const producer = @import("producer.zig");
 
+/// The buffered producer client: enqueue now, publish in the background, one
+/// worker per partition.
+pub const buffered_producer = @import("buffered_producer.zig");
+
 /// The partition receiver: the eager attach, the start-position filter,
 /// the batch receive, and the resume cursor of design.md step 19.
 pub const consumer = @import("consumer.zig");
@@ -91,6 +99,12 @@ pub const Client = client.Client;
 pub const ClientOptions = client.Options;
 /// The producer client type.
 pub const ProducerClient = producer.ProducerClient;
+/// The buffered producer client type.
+pub const BufferedProducerClient = buffered_producer.BufferedProducerClient;
+/// The options bag of the buffered producer client.
+pub const BufferedProducerOptions = buffered_producer.Options;
+/// The routing options of one buffered enqueue call.
+pub const BufferedEnqueueOptions = buffered_producer.EnqueueOptions;
 /// A set of events that one producer send carries.
 pub const EventDataBatch = producer.EventDataBatch;
 /// The options bag of `createBatch` and `sendEvents`.
@@ -127,14 +141,19 @@ test {
     _ = cbs;
     _ = event_data;
     _ = partition_hash;
+    _ = partition_resolver;
     _ = models;
     _ = management;
     _ = client;
     _ = producer;
+    _ = buffered_producer;
     _ = consumer;
     _ = recoverable;
     // The wire-level recovery tests of design.md step 20 live in their own
     // file; the import from a test block registers them without compiling
     // the file into the library.
     _ = @import("recovery_wire_test.zig");
+    // The buffered producer tests live in their own file for the same
+    // reason: the mock seam and the harness stay out of the library.
+    _ = @import("buffered_producer_test.zig");
 }
