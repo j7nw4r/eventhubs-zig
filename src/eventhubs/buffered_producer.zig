@@ -277,16 +277,28 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             self.states = try gpa.alloc(PartitionState, partition_ids.len);
 
             for (partition_ids, 0..) |partition_id, index| {
+                // The map entry goes in first: a failure after the state
+                // assignment would double-free, because the state owns the
+                // resources the per-iteration errdefer frees.
+                try self.state_map.put(gpa, partition_id, index);
+
+                // The per-iteration errdefer frees the resources this
+                // iteration created when it fails partway: the failed slot
+                // never reaches the states slice, so the teardown skips it.
                 const queue = try gpa.create(worker_mod.CommandQueue);
+                errdefer self.gpa.destroy(queue);
                 queue.* = worker_mod.CommandQueue.init(gpa);
 
                 const capacity = try gpa.create(worker_mod.Capacity);
+                errdefer self.gpa.destroy(capacity);
                 capacity.* = worker_mod.Capacity.init(options.max_buffered_event_count_per_partition);
 
                 const buffered = try gpa.create(std.atomic.Value(usize));
+                errdefer self.gpa.destroy(buffered);
                 buffered.* = .init(0);
 
                 const worker = try gpa.create(Worker);
+                errdefer self.gpa.destroy(worker);
                 worker.* = .{
                     .partition_id = partition_id,
                     .send_client = send_client,
@@ -312,7 +324,6 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
                     .worker_future = future,
                 };
                 self.spawned += 1;
-                try self.state_map.put(gpa, partition_id, index);
             }
 
             return self;
@@ -582,7 +593,8 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
 
         /// Stops the workers that already run: abandon so nothing sends,
         /// close the queues, and join every worker. The init failure path
-        /// and the deinit of an unclosed client use it.
+        /// and the deinit of an unclosed client use it. The `spawned` count
+        /// stays: the teardown frees exactly the states the workers ran on.
         fn stopWorkers(self: *Self, abandon: bool) void {
             if (self.spawned == 0) return;
             if (abandon) self.abandon.?.store(true, .release);
@@ -595,13 +607,13 @@ pub fn BufferedProducer(comptime SendClient: type, comptime Batch: type) type {
             for (self.states[0..self.spawned]) |*state| {
                 state.worker_future.await(self.io);
             }
-            self.spawned = 0;
         }
 
         /// Frees every resource the client owns. Safe on a partially built
-        /// client: the counters and the ids free only once they exist.
+        /// client: the counters and the ids free only once they exist, and
+        /// the states free only up to the workers that actually started.
         fn teardown(self: *Self) void {
-            for (self.states) |*state| {
+            for (self.states[0..self.spawned]) |*state| {
                 state.queue.deinit(self.gpa);
                 self.gpa.destroy(state.queue);
                 self.gpa.destroy(state.capacity);
