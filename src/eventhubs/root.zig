@@ -80,6 +80,10 @@ pub const client = @import("client.zig");
 /// design.md step 18.
 pub const producer = @import("producer.zig");
 
+/// The buffered producer client: enqueue now, publish in the background, one
+/// worker per partition.
+pub const buffered_producer = @import("buffered_producer.zig");
+
 /// The partition receiver: the eager attach, the start-position filter,
 /// the batch receive, and the resume cursor of design.md step 19.
 pub const consumer = @import("consumer.zig");
@@ -95,6 +99,12 @@ pub const Client = client.Client;
 pub const ClientOptions = client.Options;
 /// The producer client type.
 pub const ProducerClient = producer.ProducerClient;
+/// The buffered producer client type.
+pub const BufferedProducerClient = buffered_producer.BufferedProducerClient;
+/// The options bag of the buffered producer client.
+pub const BufferedProducerOptions = buffered_producer.Options;
+/// The routing options of one buffered enqueue call.
+pub const BufferedEnqueueOptions = buffered_producer.EnqueueOptions;
 /// A set of events that one producer send carries.
 pub const EventDataBatch = producer.EventDataBatch;
 /// The options bag of `createBatch` and `sendEvents`.
@@ -136,6 +146,7 @@ test {
     _ = management;
     _ = client;
     _ = producer;
+    _ = buffered_producer;
     _ = consumer;
     _ = recoverable;
     // The wire-level recovery tests of design.md step 20 live in their own
