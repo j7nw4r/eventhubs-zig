@@ -94,6 +94,12 @@ pub const EventData = struct {
     content_type: ?[]const u8 = null,
     /// The application properties of the event.
     properties: []const MapEntry = &.{},
+    /// The partition key the event carries to the service as an
+    /// `x-opt-partition-key` annotation. Null when the event carries no
+    /// key, and the batch-level key of `Batch.init` stands when there is
+    /// one. The buffered producer sets it per event, so one batch can mix
+    /// events with different keys.
+    partition_key: ?[]const u8 = null,
 
     /// Returns the AMQP message that carries this event on the wire.
     ///
@@ -257,8 +263,9 @@ pub const Batch = struct {
     /// The maximum encoded size of the whole batch, in bytes. The caller
     /// resolves it from the link max-message-size before it builds the batch.
     max_size: u64,
-    /// The partition key that `tryAdd` annotates on every event, and that
-    /// the envelope carries. Null when the batch has no key.
+    /// The partition key that `tryAdd` annotates on every event that
+    /// carries no key of its own, and that the envelope carries. Null when
+    /// the batch has no key.
     partition_key: ?[]const u8 = null,
     /// The complete serialization of each member, in order. The batch owns
     /// every slice.
@@ -309,7 +316,7 @@ pub const Batch = struct {
         // encoding carries it into the member bytes, and the defer below
         // frees the array on every exit of this function.
         var annotations: ?[]const MapEntry = null;
-        if (self.partition_key) |key| {
+        if (event.partition_key orelse self.partition_key) |key| {
             annotations = try self.setAnnotation(
                 message.message_annotations,
                 key_partition_key,
@@ -794,6 +801,60 @@ test "the partition key lands on every event and on the envelope" {
         const event = try ReceivedEventData.fromMessage(member.value);
         try testing.expectEqualStrings("route", event.partition_key.?);
     }
+}
+
+test "an event-level partition key beats the batch key and needs no batch key" {
+    // The buffered producer mixes keyed events of different keys in one
+    // batch, so the event-level key wins over the batch key, and a batch
+    // without a key still annotates the events that carry one.
+    var batch = Batch.init(testing.allocator, 4096, "batch-key");
+    defer batch.deinit();
+
+    try testing.expect(try batch.tryAdd(.{ .body = "a", .partition_key = "event-key" }));
+    try testing.expect(try batch.tryAdd(.{ .body = "b" }));
+
+    var envelope = try batch.takeEnvelope();
+    defer envelope.deinit();
+
+    // The envelope copies the annotations of the first event, so the
+    // event-level key stands on the envelope.
+    try testing.expectEqual(@as(usize, 1), envelope.message.message_annotations.?.len);
+    const entry = envelope.message.message_annotations.?[0];
+    try testing.expectEqualStrings(key_partition_key, annotationText(entry.key).?);
+    try testing.expectEqualStrings("event-key", stringValue(entry.value).?);
+
+    // The second event carries no key of its own, so the batch key stands.
+    const sections = switch (envelope.message.body) {
+        .data => |items| items,
+        else => return error.Unexpected,
+    };
+    try testing.expectEqual(@as(usize, 2), sections.len);
+    const second = try Message.decode(testing.allocator, sections[1]);
+    defer second.deinit();
+    const second_event = try ReceivedEventData.fromMessage(second.value);
+    try testing.expectEqualStrings("batch-key", second_event.partition_key.?);
+
+    // A batch without a batch-level key annotates only the events that
+    // carry a key of their own.
+    var plain = Batch.init(testing.allocator, 4096, null);
+    defer plain.deinit();
+    try testing.expect(try plain.tryAdd(.{ .body = "c", .partition_key = "only-key" }));
+    try testing.expect(try plain.tryAdd(.{ .body = "d" }));
+    var plain_envelope = try plain.takeEnvelope();
+    defer plain_envelope.deinit();
+    const plain_sections = switch (plain_envelope.message.body) {
+        .data => |items| items,
+        else => return error.Unexpected,
+    };
+    try testing.expectEqual(@as(usize, 2), plain_sections.len);
+    const first_member = try Message.decode(testing.allocator, plain_sections[0]);
+    defer first_member.deinit();
+    const first_event = try ReceivedEventData.fromMessage(first_member.value);
+    try testing.expectEqualStrings("only-key", first_event.partition_key.?);
+    const second_member = try Message.decode(testing.allocator, plain_sections[1]);
+    defer second_member.deinit();
+    const second_plain = try ReceivedEventData.fromMessage(second_member.value);
+    try testing.expectEqual(@as(?[]const u8, null), second_plain.partition_key);
 }
 
 test "an event that does not fit leaves the batch unchanged" {
