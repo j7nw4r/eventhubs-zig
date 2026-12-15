@@ -709,8 +709,8 @@ pub const ProducerClient = struct {
     /// release: the producer frees before the client, and a dead session
     /// keeps its retired bundle until the client teardown.
     fn releaseSender(self: *ProducerClient, entry: *SenderEntry) void {
-        std.debug.assert(entry.pins > 0);
         self.senders_mutex.lockUncancelable(self.io);
+        std.debug.assert(entry.pins > 0);
         entry.pins -= 1;
         const last = entry.pins == 0;
         self.senders_mutex.unlock(self.io);

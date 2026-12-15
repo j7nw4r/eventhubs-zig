@@ -1887,16 +1887,19 @@ test "a retired sender survives until its last borrower releases it" {
     // One of the two tasks owns the recovery and writes the recovery
     // detach plus the re-attach; the other blocks on the sender map lock
     // and cannot leave its retry loop until the recovery finishes, so
-    // both borrows provably outlive the recovery. The assert is the
+    // both borrows provably outlive the recovery. The observation is the
     // negative test of issue #83: before the fix the recovery frees the
-    // sender here, while the second borrower still holds it, and this
-    // check fails. After the fix the sender is retired, not freed, and
-    // stays alive until the last release.
+    // sender here, while the second borrower still holds it, and the
+    // observation is false. After the fix the sender is retired, not
+    // freed, and stays alive until the last release. The test captures
+    // the observation now, then opens the gate and awaits both tasks
+    // before asserting it, so the teardown never runs underneath a live
+    // task.
     try waitForFrames(io, &fixture.counter, 7);
     const name2 = try attachNameOnWire(gpa, fixture.mock.sent(), 2);
     defer gpa.free(name2);
     try patchAttachName(fixture.script, name2);
-    try testing.expect(!tracker.wasFreed(old_addr));
+    const old_still_live = !tracker.wasFreed(old_addr);
 
     // The recovery completes: the resend lands on the fresh link, and the
     // blocked borrower rides the fresh entry too.
@@ -1904,6 +1907,9 @@ test "a retired sender survives until its last borrower releases it" {
 
     future_a.await(io);
     future_b.await(io);
+
+    // The retired sender stayed alive while both borrowers held it.
+    try testing.expect(old_still_live);
 
     // Both sends recovered and succeeded: one task re-attached the fresh
     // sender, and the other found it in the map and rode it.
