@@ -21,6 +21,14 @@ the package and of both modules.
   as scripted-peer tests: a connection drop mid-receive recovers and
   resumes at the next offset, a link detach during send recovers and the
   batch lands once, and a terminal detach surfaces without retry.
+- The checkpoint store interface of milestone 5 (issue #73, epic #40 §5
+  E3): the `CheckpointStore` vtable, the `Checkpoint` and `Ownership`
+  models with the blob key layout, and the in-memory reference store.
+  The key folds the namespace, the hub name, and the consumer group to
+  lowercase ASCII, and keeps the partition id case, so one Event Hub
+  lands on one key set however the caller spells the group. A stale ETag
+  is a lost claim, never an error: the store omits the partition and the
+  batch continues, and every write rotates the ETag to a fresh UUID.
 
 ## 1.0.0 - 2026-12-09
 
