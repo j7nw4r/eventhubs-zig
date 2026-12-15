@@ -1001,14 +1001,23 @@ pub const Session = struct {
         errdefer self.gpa.free(owned_name);
 
         try self.links.ensureUnusedCapacity(self.gpa, 1);
-        // The router task binds the input handle without an allocator, so the
-        // room for that entry comes from here.
-        try self.input_handles.ensureUnusedCapacity(self.gpa, 1);
         self.links.putAssumeCapacity(handle, .{
             .name = owned_name,
             .input_handle = null,
             .queue = queue,
         });
+        // The router task binds the input handle without an allocator, so
+        // the room for every bind that is still outstanding comes from
+        // here. Concurrent attaches can leave several binds outstanding at
+        // once: each link that the remote peer has not answered yet consumes
+        // one entry of `input_handles` when its attach frame arrives, so the
+        // reservation counts every unbound link instead of reserving one.
+        var outstanding: usize = 0;
+        var unbound = self.links.valueIterator();
+        while (unbound.next()) |entry| {
+            if (entry.input_handle == null) outstanding += 1;
+        }
+        try self.input_handles.ensureUnusedCapacity(self.gpa, @intCast(outstanding));
 
         // The session can end while this call waits for the lock. Close the
         // queue of the new link here, or its reader waits for a frame that no
@@ -3636,6 +3645,101 @@ test "two links cannot share one name" {
     // A detach frees the handle for the next link.
     session.detachLink(0);
     try testing.expectEqual(@as(u32, 0), try session.attachLink("the-link", &queue_two));
+}
+
+/// One attach that runs in its own task, so that several attaches can be
+/// outstanding at once and expose a reservation that covers only one bind.
+const AttachTask = struct {
+    session: *Session,
+    name: []const u8,
+    queue: *FrameQueue,
+    handle: ?u32 = null,
+    err: ?anyerror = null,
+
+    fn run(self: *AttachTask) void {
+        const handle = self.session.attachLink(self.name, self.queue) catch |err| {
+            self.err = err;
+            return;
+        };
+        self.handle = handle;
+    }
+};
+
+test "concurrent attaches reserve input handle room for every outstanding bind" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: Storage = try .init(gpa, 4);
+    defer storage.deinit(gpa);
+
+    // More links than one map generation holds under the max load, so the
+    // reservation of every attach must count the binds that are still
+    // outstanding: the remote peer has not answered any of them when the
+    // next attach runs.
+    const link_count = 10;
+    var name_bufs: [link_count][16]u8 = undefined;
+    var names: [link_count][]const u8 = undefined;
+    for (&names, 0..) |*name, i| {
+        name.* = try std.fmt.bufPrint(&name_bufs[i], "link-{d}", .{i});
+    }
+    var bufs: [link_count][1]Frame = undefined;
+    var queues: [link_count]FrameQueue = undefined;
+    for (&bufs, &queues) |*buf, *queue| {
+        queue.* = .init(buf);
+    }
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink);
+    const gate_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+
+    var gates = [_]Gate{.{ .at = gate_at, .after_frames = 2 }};
+    var peer: Peer = .init(gpa, io, sink.written(), &gates, .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    const connection = try Connection.open(gpa, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 4 });
+    defer session.deinit();
+
+    // The concurrent attaches: every task attaches one link of its own, and
+    // no remote attach frame has arrived yet, so every bind is outstanding
+    // when the next attach reserves.
+    var tasks: [link_count]AttachTask = undefined;
+    for (&tasks, names, &queues) |*task, name, *queue| {
+        task.* = .{ .session = session, .name = name, .queue = queue };
+    }
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    for (&tasks) |*task| {
+        group.async(io, AttachTask.run, .{task});
+    }
+    try group.await(io);
+
+    // Every attach landed on its own handle, and none failed.
+    var handles: [link_count]u32 = undefined;
+    for (tasks, 0..) |task, i| {
+        try testing.expect(task.err == null);
+        const handle = task.handle orelse return error.TestUnexpectedResult;
+        handles[i] = handle;
+        for (handles[0..i]) |other| {
+            try testing.expect(handle != other);
+        }
+    }
+
+    // The binds of the remote attach frames now run, one per link. Each put
+    // consumes the room its attach reserved; without the reservation of
+    // every outstanding bind the map runs out of room and the put underflows.
+    for (tasks, 0..) |task, i| {
+        const queue = try session.bindInputHandle(task.name, @intCast(i));
+        try testing.expect(queue == task.queue);
+    }
+    try testing.expectEqual(@as(u32, link_count), session.input_handles.count());
 }
 
 test "a transfer that passes the window of the remote peer is refused" {
