@@ -1884,21 +1884,33 @@ test "a retired sender survives until its last borrower releases it" {
     // it: the shared link dies while both sends wait for the disposition.
     try waitForFrames(io, &fixture.counter, 5);
 
-    // One of the two tasks owns the recovery and writes the recovery
-    // detach plus the re-attach; the other blocks on the sender map lock
-    // and cannot leave its retry loop until the recovery finishes, so
-    // both borrows provably outlive the recovery. The observation is the
-    // negative test of issue #83: before the fix the recovery frees the
-    // sender here, while the second borrower still holds it, and the
-    // observation is false. After the fix the sender is retired, not
-    // freed, and stays alive until the last release. The test captures
-    // the observation now, then opens the gate and awaits both tasks
-    // before asserting it, so the teardown never runs underneath a live
-    // task.
-    try waitForFrames(io, &fixture.counter, 7);
-    const name2 = try attachNameOnWire(gpa, fixture.mock.sent(), 2);
-    defer gpa.free(name2);
-    try patchAttachName(fixture.script, name2);
+    // One of the two tasks owns the recovery and writes the re-attach;
+    // the other blocks on the sender map lock and cannot leave its retry
+    // loop until the recovery finishes, so both borrows provably outlive
+    // the recovery. The wait below reads the wire directly instead of the
+    // frame counter: the recovery detach frame depends on which task wins
+    // the race to write it, the router and the recovery, so the frame
+    // model is not stable across schedulers. The second attach frame, in
+    // contrast, is written only inside the recovery re-attach, and the
+    // peer answer of it stays gated, so the frame proves the recovery
+    // runs and holds the map lock while the gate stays closed. The
+    // observation is the negative test of issue #83: before the fix the
+    // recovery frees the sender before it re-attaches, so the observation
+    // is false once the frame lands; after the fix the sender is retired,
+    // not freed, and stays alive until the last release. The test
+    // captures the observation now, then opens the gate and awaits both
+    // tasks before asserting it, so the teardown never runs underneath a
+    // live task.
+    var name2: ?[]const u8 = null;
+    var waited: usize = 0;
+    while (name2 == null) : (waited += 1) {
+        if (waited == 5000) return error.Timeout;
+        name2 = attachNameOnWire(gpa, fixture.mock.sent(), 2) catch null;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const fresh_name = name2.?;
+    defer gpa.free(fresh_name);
+    try patchAttachName(fixture.script, fresh_name);
     const old_still_live = !tracker.wasFreed(old_addr);
 
     // The recovery completes: the resend lands on the fresh link, and the
