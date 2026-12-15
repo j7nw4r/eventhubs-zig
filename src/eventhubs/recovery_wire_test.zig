@@ -1689,18 +1689,29 @@ test "two sends on one path recover together after a forced detach" {
 // The sender lifetime after a recovery (issue #83)
 // -------------------------------------------------------------------------
 
-/// An allocator that records the addresses it frees.
+/// An allocator that records the addresses it frees, with a sequence
+/// number per free.
 ///
 /// The issue #83 tests ask it one question: was the address of a retired
-/// sender freed while a borrower still held it? The allocator delegates
-/// every operation to the testing allocator, so the leak check of the test
-/// still runs. The freed set only grows, which keeps the check robust even
-/// when the underlying allocator reuses a freed address.
+/// sender freed since a marker the test took before the sender attached?
+/// The sequence number keeps the answer immune to address reuse: a free
+/// that predates the marker cannot describe the sender, and a sender that
+/// was freed and whose address a later allocation reused still carries
+/// its free. The allocator delegates every operation to the testing
+/// allocator, so the leak check of the test still runs.
 const TrackingAllocator = struct {
     io: Io,
     inner: std.mem.Allocator,
     mutex: Io.Mutex = .init,
-    freed: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// The number of frees recorded so far. Every free takes the next
+    /// number, so a marker compares against a total order.
+    seq: usize = 0,
+    freed: std.ArrayListUnmanaged(FreeRecord) = .empty,
+
+    const FreeRecord = struct {
+        addr: usize,
+        seq: usize,
+    };
 
     fn init(io: Io, inner: std.mem.Allocator) TrackingAllocator {
         return .{ .io = io, .inner = inner };
@@ -1716,11 +1727,23 @@ const TrackingAllocator = struct {
         } };
     }
 
-    /// True when `addr` has been freed at some point of the test.
-    fn wasFreed(self: *TrackingAllocator, addr: usize) bool {
+    /// A marker of the free sequence: a test takes it before the sender
+    /// it watches attaches, and asks `wasFreedSince` about the frees
+    /// after it.
+    fn freeMark(self: *TrackingAllocator) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.freed.contains(addr);
+        return self.seq;
+    }
+
+    /// True when `addr` was freed after the marker `mark`.
+    fn wasFreedSince(self: *TrackingAllocator, addr: usize, mark: usize) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.freed.items) |record| {
+            if (record.addr == addr and record.seq > mark) return true;
+        }
+        return false;
     }
 
     fn allocImpl(
@@ -1763,9 +1786,13 @@ const TrackingAllocator = struct {
     ) void {
         const self: *TrackingAllocator = @ptrCast(@alignCast(ptr));
         self.mutex.lockUncancelable(self.io);
-        // The bookkeeping map allocates through the inner allocator, so a
-        // failed insert drops the record but never the block itself.
-        self.freed.put(self.inner, @intFromPtr(memory.ptr), {}) catch {};
+        // The record list allocates through the inner allocator, so a
+        // failed append drops the record but never the block itself.
+        self.seq += 1;
+        self.freed.append(self.inner, .{
+            .addr = @intFromPtr(memory.ptr),
+            .seq = self.seq,
+        }) catch {};
         self.mutex.unlock(self.io);
         std.mem.Allocator.rawFree(self.inner, memory, alignment, ret_addr);
     }
@@ -1858,6 +1885,13 @@ test "a retired sender survives until its last borrower releases it" {
         }
     };
 
+    // The free marker goes before the first task starts: the old sender
+    // attaches inside it, so every free that predates the marker belongs
+    // to the fixture setup and cannot describe the sender. The observation
+    // below compares against the marker, which keeps it immune to the
+    // underlying allocator reusing a setup address for the sender.
+    const free_mark = tracker.freeMark();
+
     var run_a: SendRun = .{ .producer = producer };
     var future_a = try io.concurrent(SendRun.run, .{&run_a});
 
@@ -1911,16 +1945,7 @@ test "a retired sender survives until its last borrower releases it" {
     const fresh_name = name2.?;
     defer gpa.free(fresh_name);
     try patchAttachName(fixture.script, fresh_name);
-    const old_still_live = !tracker.wasFreed(old_addr);
-    // DIAGNOSTIC (temporary, issue #83 macOS investigation)
-    std.debug.print("DIAG capture: counter={d} puts={d} map_count={d} freed={any} result_a={any} result_b={any}\n", .{
-        fixture.counter.frames.load(.acquire),
-        fixture.cbs_transport.puts,
-        producer.senders.count(),
-        tracker.wasFreed(old_addr),
-        run_a.result,
-        run_b.result,
-    });
+    const old_still_live = !tracker.wasFreedSince(old_addr, free_mark);
 
     // The recovery completes: the resend lands on the fresh link, and the
     // blocked borrower rides the fresh entry too.
@@ -1928,16 +1953,6 @@ test "a retired sender survives until its last borrower releases it" {
 
     future_a.await(io);
     future_b.await(io);
-
-    // DIAGNOSTIC (temporary, issue #83 macOS investigation)
-    std.debug.print("DIAG done: counter={d} puts={d} map_count={d} freed={any} result_a={any} result_b={any}\n", .{
-        fixture.counter.frames.load(.acquire),
-        fixture.cbs_transport.puts,
-        producer.senders.count(),
-        tracker.wasFreed(old_addr),
-        run_a.result,
-        run_b.result,
-    });
 
     // The retired sender stayed alive while both borrowers held it.
     try testing.expect(old_still_live);
@@ -1955,7 +1970,7 @@ test "a retired sender survives until its last borrower releases it" {
     // The deferred free ran: the last borrower release freed the retired
     // sender, so the retention is bounded. The leak check of the test
     // covers the rest.
-    try testing.expect(tracker.wasFreed(old_addr));
+    try testing.expect(tracker.wasFreedSince(old_addr, free_mark));
 
     // The wire saw two attaches (the initial and the recovery) and four
     // transfers (the two first sends and the two resends). The CBS
