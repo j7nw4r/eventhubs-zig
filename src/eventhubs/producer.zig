@@ -499,7 +499,7 @@ pub const ProducerClient = struct {
             }
         }
 
-        try self.sendWithRetry(sender, sink.written(), envelope.format, diag);
+        try self.sendWithRetry(sender, batch.path, sink.written(), envelope.format, diag);
     }
 
     /// Sends every event as one batch, and nothing goes on the wire unless
@@ -558,7 +558,7 @@ pub const ProducerClient = struct {
             }
         }
 
-        try self.sendWithRetry(sender, sink.written(), amqp.message.message_format, diag);
+        try self.sendWithRetry(sender, path, sink.written(), amqp.message.message_format, diag);
     }
 
     // ---------------------------------------------------------------------
@@ -577,7 +577,15 @@ pub const ProducerClient = struct {
     fn senderFor(self: *ProducerClient, path: []const u8) anyerror!*amqp.Sender {
         self.senders_mutex.lockUncancelable(self.io);
         defer self.senders_mutex.unlock(self.io);
+        return self.senderForLocked(path);
+    }
 
+    /// The body of `senderFor`: the caller holds `senders_mutex`, so the
+    /// lookup, the attach, and the put form one critical section. The
+    /// recovery path of `recoverSender` runs the same body under the same
+    /// lock acquisition, so a recovery and a first attach never interleave
+    /// on the map.
+    fn senderForLocked(self: *ProducerClient, path: []const u8) anyerror!*amqp.Sender {
         if (self.senders.get(path)) |entry| return entry.sender;
 
         // The connection level of the recovery of design.md step 20: a
@@ -626,36 +634,38 @@ pub const ProducerClient = struct {
     /// session caches on every reconnect action; the producer cache is
     /// this map entry, and the CBS re-authorization covers the connection
     /// level clear. Returns the fresh sender.
-    fn recoverSender(self: *ProducerClient, failed: *amqp.Sender) anyerror!*amqp.Sender {
-        // Find the path the failed sender belongs to. The map key is the
-        // path the sender carries.
-        var path: []const u8 = undefined;
-        var found = false;
-        var it = self.senders.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.sender == failed) {
-                path = entry.key_ptr.*;
-                found = true;
-                break;
-            }
-        }
-        if (!found) return failed; // The sender is not in the map: nothing to recover.
+    ///
+    /// The whole recovery runs under the sender map lock: the lookup of
+    /// the dead entry, its removal, and the re-attach form one critical
+    /// section, so no other task observes a half recovered cache, and no
+    /// second task attaches or hands out a sender for the path while the
+    /// recovery runs. The lock order matches the attach path: the sender
+    /// map first, then the redial mutex of `ensureLive`, then the locks
+    /// of the sender. `path` is the destination the failed send targets:
+    /// the caller owns it, and it lives until the call returns.
+    fn recoverSender(self: *ProducerClient, path: []const u8, failed: *amqp.Sender) anyerror!*amqp.Sender {
+        self.senders_mutex.lockUncancelable(self.io);
+        defer self.senders_mutex.unlock(self.io);
 
-        // The entry owns the path copy it carries, and the removal frees
-        // it: the recovery takes its own copy of the path first, so the
-        // re-attach does not read a freed key.
-        const path_copy = try self.gpa.dupe(u8, path);
-        errdefer self.gpa.free(path_copy);
-
-        // The link is dead: the detach is best effort, and the entry dies
-        // with it. The local free runs while the session is still alive:
-        // the link gives its handle back to the session, so it cannot
+        // The failed sender is the map entry of the path when this task
+        // owns the recovery: the link is dead, the entry dies with it,
+        // and the local free runs while the session is still alive: the
+        // link gives its handle back to the session, so it cannot
         // outlive the session. The audience stays authorized: the CBS
         // token outlives the link, and the fresh attach re-authorizes it
         // anyway.
-        failed.detach(.{}) catch {};
-        failed.deinit();
-        if (self.senders.fetchRemove(path)) |removed| self.gpa.free(removed.key);
+        if (self.senders.get(path)) |entry| {
+            if (entry.sender != failed) {
+                // A concurrent recovery already dropped the failed
+                // sender and attached the fresh one the entry holds:
+                // the failed sender is dead and freed, and no call
+                // touches it.
+                return entry.sender;
+            }
+            failed.detach(.{}) catch {};
+            failed.deinit();
+            if (self.senders.fetchRemove(path)) |removed| self.gpa.free(removed.key);
+        }
 
         // The connection level of the recovery of design.md step 20: a
         // connection failure deadens the session this sender lived on,
@@ -663,9 +673,11 @@ pub const ProducerClient = struct {
         // sender attaches on a live session.
         _ = try self.client.ensureLive();
 
-        const fresh = try self.senderFor(path_copy);
-        self.gpa.free(path_copy);
-        return fresh;
+        // The re-attach runs under the same lock acquisition. When the
+        // entry is gone a concurrent recovery dropped it, and when the
+        // entry is fresh this task attached it. The map is whole at
+        // every point a lookup can observe it.
+        return self.senderForLocked(path);
     }
 
     /// Runs one encoded send inside the standard retry loop.
@@ -679,9 +691,13 @@ pub const ProducerClient = struct {
     /// exhaustion the diagnostic carries the delivery-may-have-occurred
     /// caveat, because the last attempt may still reach the service. Every
     /// give-up emits exactly one structured lifecycle event (fold E8).
+    /// `path` is the destination of the send: the recovery layer of step
+    /// 20 re-attaches the sender of `path`, so the call carries it even
+    /// though the send already holds the sender.
     fn sendWithRetry(
         self: *ProducerClient,
         sender: *amqp.Sender,
+        path: []const u8,
         payload: []const u8,
         format: u32,
         diag: ?*errors.Diagnostic,
@@ -730,7 +746,7 @@ pub const ProducerClient = struct {
                 // The batch is resent on the fresh link; at-least-once
                 // means a retry can duplicate an event.
                 .recover => {
-                    live = try self.recoverSender(live);
+                    live = try self.recoverSender(path, live);
                     attempt += 1;
                 },
                 .retries_exhausted => {

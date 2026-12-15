@@ -15,6 +15,10 @@
 //!   resends the batch, and the scripted peer settles it once.
 //! - A terminal detach surfaces without retry: a stolen link surfaces
 //!   `error.ConsumerDisconnected`, and no re-attach reaches the wire.
+//! - The recovery of a failed send serializes on the sender map lock
+//!   (issue #81): a concurrent attach waits for the recovery, and two
+//!   sends that die on one link recover together without racing the
+//!   cache.
 //!
 //! The re-dial runs over an injected wire through the bundle seam of the
 //! client (`client.BundleSource`): the production dial needs a broker,
@@ -1384,4 +1388,299 @@ test "a link detach during send recovers and the batch lands once" {
     // opened.
     try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
     try testing.expect(fixture.client.bundle.connection.failure() == null);
+}
+
+// -------------------------------------------------------------------------
+// The recovery against a concurrent attach
+// -------------------------------------------------------------------------
+
+test "a recovery holds the sender cache against a concurrent attach" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The script of the wire: the handshake, the first attach answer, the
+    // credit flow, the forced detach that kills the first link, the second
+    // attach answer, the second credit flow, the accepted disposition of
+    // the resend, the accepted disposition of the second task, and the
+    // detach answer of the deinit detach.
+    var script = Script.init(gpa);
+    defer script.list.deinit(gpa);
+    try script.addHandshake();
+    const attach1_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const forced_detach_at = script.here();
+    try script.addForcedDetach();
+    const attach2_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const disposition1_at = script.here();
+    try script.addAcceptedDisposition(1);
+    const disposition2_at = script.here();
+    try script.addAcceptedDisposition(2);
+    try script.addDetachAnswer();
+
+    // The gates, in script order: the begin answer opens after the open
+    // and begin frames; the two attach answers are manual (the test
+    // patches the generated names); the detach opens after the first
+    // transfer (the fourth frame); the two dispositions open after the
+    // two sends on the fresh link (the seventh and eighth frames, in
+    // either order); the final detach answer opens after the deinit
+    // detach (the ninth frame).
+    var gates = [_]Gate{
+        .{ .at = script.begin_at, .after_frames = 2 },
+        .{ .at = attach1_at, .after_frames = Gate.manual },
+        .{ .at = forced_detach_at, .after_frames = 4 },
+        .{ .at = attach2_at, .after_frames = Gate.manual },
+        .{ .at = disposition1_at, .after_frames = 7 },
+        .{ .at = disposition2_at, .after_frames = 8 },
+        .{ .at = script.detach_at, .after_frames = 9 },
+    };
+    // Wire two: unused by this test, but the fixture needs it.
+    var script2 = Script.init(gpa);
+    defer script2.list.deinit(gpa);
+    try script2.addHandshake();
+    var gates2 = [_]Gate{.{ .at = script2.begin_at, .after_frames = 2 }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, io, try script.bytes(), &gates, try script2.bytes(), &gates2);
+    defer fixture.deinit(gpa);
+
+    const producer = try producer_mod.ProducerClient.init(gpa, io, fixture.client);
+    defer producer.deinit();
+
+    // The two tasks: both target the hub path, so both borrow the one
+    // sender of the path. The first send dies with the forced detach and
+    // recovers; the second task reaches the sender map while the recovery
+    // runs.
+    const SendRun = struct {
+        producer: *producer_mod.ProducerClient,
+        result: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var batch = self.producer.createBatch(.{}, null) catch |err| {
+                self.result = err;
+                return;
+            };
+            defer batch.deinit();
+            const added = batch.tryAdd(.{ .body = "the-batch" }) catch |err| {
+                self.result = err;
+                return;
+            };
+            if (!added) {
+                self.result = error.TestUnexpectedResult;
+                return;
+            }
+            self.producer.send(batch, null) catch |err| {
+                self.result = err;
+            };
+        }
+    };
+
+    var run_a: SendRun = .{ .producer = producer };
+    var future_a = try io.concurrent(SendRun.run, .{&run_a});
+
+    // The first attach: patch the scripted answer with the name the code
+    // under test generated.
+    try waitForFrames(io, &fixture.counter, 3);
+    const name1 = try attachNameOnWire(gpa, fixture.mock.sent(), 1);
+    defer gpa.free(name1);
+    try patchAttachName(fixture.script, name1);
+    gates[1].event.set(io);
+
+    // The forced detach lands after the first transfer: the first send
+    // fails, and the recovery removes the dead entry and re-attaches.
+    // The re-attach stays gated, so the recovery holds the cache open.
+    try waitForFrames(io, &fixture.counter, 6);
+    const name2 = try attachNameOnWire(gpa, fixture.mock.sent(), 2);
+    defer gpa.free(name2);
+    try patchAttachName(fixture.script, name2);
+
+    // The second task starts while the recovery holds the map: its
+    // attach waits for the recovery to finish, so no frame of the second
+    // task reaches the wire while the re-attach answer is gated. The
+    // bound is generous: the task needs no I/O before its first frame,
+    // so a frame that does not appear within 500 ms does not appear.
+    var run_b: SendRun = .{ .producer = producer };
+    var future_b = try io.concurrent(SendRun.run, .{&run_b});
+    try io.sleep(.fromMilliseconds(500), .awake);
+    try testing.expectEqual(
+        @as(u32, 6),
+        fixture.counter.frames.load(.acquire),
+    );
+
+    // The recovery completes: the resend lands on the fresh link, and the
+    // second task proceeds on the sender the recovery attached.
+    gates[3].event.set(io);
+
+    future_a.await(io);
+    future_b.await(io);
+
+    // Both tasks succeeded on the shared cache: the recovery re-attached,
+    // and the second send rode the fresh link.
+    try testing.expectEqual(@as(?anyerror, null), run_a.result);
+    try testing.expectEqual(@as(?anyerror, null), run_b.result);
+
+    // The cache holds the one sender of the path: the recovery replaced
+    // the dead entry, and the second task found it. No sender leaked and
+    // none attached twice.
+    try testing.expectEqual(@as(usize, 1), producer.senders.count());
+
+    // The wire saw two attaches (the initial and the recovery) and three
+    // transfers (the first send, the resend, the second task). The CBS
+    // authorized twice: the second task found the sender in the map and
+    // authorized nothing.
+    var sent = try SentFrames.parse(gpa, fixture.mock.sent());
+    defer sent.deinit();
+    try testing.expectEqual(@as(usize, 2), sent.count(.attach));
+    try testing.expectEqual(@as(usize, 3), sent.count(.transfer));
+    try testing.expectEqual(@as(usize, 2), fixture.cbs_transport.puts);
+
+    // The connection stayed alive: the forced detach was link level, no
+    // re-dial ran, and wire two never opened.
+    try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
+}
+
+test "two sends on one path recover together after a forced detach" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The script of the wire: the handshake, the attach answer, the credit
+    // flow, the forced detach that kills the link, the recovery attach
+    // answer, the credit flow of the fresh link, the accepted dispositions
+    // of the two resends, and the detach answer of the deinit detach. The
+    // session stamps the delivery ids: the two first sends carry ids 0 and
+    // 1, the two resends carry ids 2 and 3, in either order.
+    var script = Script.init(gpa);
+    defer script.list.deinit(gpa);
+    try script.addHandshake();
+    const attach1_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const forced_detach_at = script.here();
+    try script.addForcedDetach();
+    const attach2_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const disposition2_at = script.here();
+    try script.addAcceptedDisposition(2);
+    const disposition3_at = script.here();
+    try script.addAcceptedDisposition(3);
+    try script.addDetachAnswer();
+
+    // The gates, in script order: the begin answer opens after the open
+    // and begin frames; the two attach answers are manual (the test
+    // patches the generated names); the detach opens after the two
+    // transfers (the fifth frame); the two dispositions open after the
+    // two resends (the eighth and ninth frames); the final detach answer
+    // opens after the deinit detach (the tenth frame).
+    var gates = [_]Gate{
+        .{ .at = script.begin_at, .after_frames = 2 },
+        .{ .at = attach1_at, .after_frames = Gate.manual },
+        .{ .at = forced_detach_at, .after_frames = 5 },
+        .{ .at = attach2_at, .after_frames = Gate.manual },
+        .{ .at = disposition2_at, .after_frames = 8 },
+        .{ .at = disposition3_at, .after_frames = 9 },
+        .{ .at = script.detach_at, .after_frames = 10 },
+    };
+    // Wire two: unused by this test, but the fixture needs it.
+    var script2 = Script.init(gpa);
+    defer script2.list.deinit(gpa);
+    try script2.addHandshake();
+    var gates2 = [_]Gate{.{ .at = script2.begin_at, .after_frames = 2 }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, io, try script.bytes(), &gates, try script2.bytes(), &gates2);
+    defer fixture.deinit(gpa);
+
+    const producer = try producer_mod.ProducerClient.init(gpa, io, fixture.client);
+    defer producer.deinit();
+
+    // The two tasks: both target the hub path, so both borrow the one
+    // sender of the path. The forced detach kills that sender while both
+    // sends wait for the disposition, and both sends recover.
+    const SendRun = struct {
+        producer: *producer_mod.ProducerClient,
+        result: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var batch = self.producer.createBatch(.{}, null) catch |err| {
+                self.result = err;
+                return;
+            };
+            defer batch.deinit();
+            const added = batch.tryAdd(.{ .body = "the-batch" }) catch |err| {
+                self.result = err;
+                return;
+            };
+            if (!added) {
+                self.result = error.TestUnexpectedResult;
+                return;
+            }
+            self.producer.send(batch, null) catch |err| {
+                self.result = err;
+            };
+        }
+    };
+
+    var run_a: SendRun = .{ .producer = producer };
+    var future_a = try io.concurrent(SendRun.run, .{&run_a});
+
+    // The first attach: patch the scripted answer with the name the code
+    // under test generated.
+    try waitForFrames(io, &fixture.counter, 3);
+    const name1 = try attachNameOnWire(gpa, fixture.mock.sent(), 1);
+    defer gpa.free(name1);
+    try patchAttachName(fixture.script, name1);
+    gates[1].event.set(io);
+
+    // The first transfer is written, so the sender sits in the map: the
+    // second task finds it and sends on it instead of attaching again.
+    try waitForFrames(io, &fixture.counter, 4);
+    var run_b: SendRun = .{ .producer = producer };
+    var future_b = try io.concurrent(SendRun.run, .{&run_b});
+
+    // The second transfer lands, and the forced detach gate opens after
+    // it: the link dies while both sends wait for the disposition.
+    try waitForFrames(io, &fixture.counter, 5);
+
+    // The recovery re-attaches under the sender map lock: the test holds
+    // the attach answer gated, so the second recovery waits for the first
+    // to finish instead of racing it.
+    try waitForFrames(io, &fixture.counter, 7);
+    const name2 = try attachNameOnWire(gpa, fixture.mock.sent(), 2);
+    defer gpa.free(name2);
+    try patchAttachName(fixture.script, name2);
+    gates[3].event.set(io);
+
+    future_a.await(io);
+    future_b.await(io);
+
+    // Both sends recovered and succeeded: one task re-attached the fresh
+    // sender, and the other found it in the map and rode it.
+    try testing.expectEqual(@as(?anyerror, null), run_a.result);
+    try testing.expectEqual(@as(?anyerror, null), run_b.result);
+
+    // The cache holds the one sender of the path: the recovery replaced
+    // the dead entry once, and the second recovery read the fresh entry.
+    // No sender leaked and none attached twice.
+    try testing.expectEqual(@as(usize, 1), producer.senders.count());
+
+    // The wire saw two attaches (the initial and the recovery) and four
+    // transfers (the two first sends and the two resends). The CBS
+    // authorized twice: the second task found the sender in the map and
+    // authorized nothing.
+    var sent = try SentFrames.parse(gpa, fixture.mock.sent());
+    defer sent.deinit();
+    try testing.expectEqual(@as(usize, 2), sent.count(.attach));
+    try testing.expectEqual(@as(usize, 4), sent.count(.transfer));
+    try testing.expectEqual(@as(usize, 2), fixture.cbs_transport.puts);
+
+    // The connection stayed alive: the forced detach was link level, no
+    // re-dial ran, and wire two never opened.
+    try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
 }
