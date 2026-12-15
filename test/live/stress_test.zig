@@ -4,11 +4,15 @@
 //! run: one client attaches senders to every partition of the hub
 //! concurrently, which is the live guard for the per-connection CBS
 //! authorization serialization (epic #40, E9; the service failure mode of
-//! overlapping `$cbs` links is a non-retryable `NotAllowed`). The
-//! reconnect soak runs only when `EVENTHUB_STRESS=1` marks the run, so a
-//! normal run stays fast. The tests return `error.SkipZigTest` when
-//! `EVENTHUB_CONNECTION_STRING` is absent. The connection string never
-//! reaches a log line or an error text.
+//! overlapping `$cbs` links is a non-retryable `NotAllowed`). The guard
+//! drives one producer per partition task: the producer serializes the
+//! authorizations of its own paths behind its sender map lock, so the
+//! independent producers are what overlap the token round trips on the
+//! one connection, and the per-connection CBS lock is the serialization
+//! the guard proves. The reconnect soak runs only when `EVENTHUB_STRESS=1`
+//! marks the run, so a normal run stays fast. The tests return
+//! `error.SkipZigTest` when `EVENTHUB_CONNECTION_STRING` is absent. The
+//! connection string never reaches a log line or an error text.
 
 const std = @import("std");
 const eventhubs = @import("eventhubs");
@@ -32,23 +36,44 @@ const soak_gap_ms: i64 = 20_000;
 // -------------------------------------------------------------------------
 
 /// The context of the concurrent partition sends. Each task owns one slot
-/// of the results array, so the tasks need no lock.
+/// of the results array, so the tasks need no lock. Each task builds its
+/// own producer on the shared client, so the CBS authorizations of the
+/// tasks overlap on the one connection.
 const PartitionSendCtx = struct {
-    producer: *eventhubs.ProducerClient,
+    client: *eventhubs.Client,
+    gpa: std.mem.Allocator,
+    io: Io,
     run_id: []const u8,
     results: []?anyerror,
 };
 
-/// The one task of the concurrent send: it builds a batch for one
-/// partition, adds one stamped event, and sends it. The error, if any,
-/// lands in the results slot of the task.
+/// The one task of the concurrent send: it builds a producer of its own,
+/// builds a batch for one partition, adds one stamped event, and sends it.
+/// The error, if any, lands in the results slot of the task.
 const PartitionSendTask = struct {
     ctx: *PartitionSendCtx,
     partition_id: []const u8,
     index: usize,
 
     fn run(self: PartitionSendTask) void {
-        var batch = self.ctx.producer.createBatch(
+        // One producer per task: the producer serializes the CBS
+        // authorizations of its own paths behind its sender map lock, so
+        // independent producers are what overlap the token round trips on
+        // the one connection. The per-connection CBS authorization mutex
+        // serializes them; without it the service answers the overlapping
+        // `$cbs` links with a non-retryable NotAllowed and this task
+        // records the error.
+        var producer = eventhubs.ProducerClient.init(
+            self.ctx.gpa,
+            self.ctx.io,
+            self.ctx.client,
+        ) catch |err| {
+            self.ctx.results[self.index] = err;
+            return;
+        };
+        defer producer.deinit();
+
+        var batch = producer.createBatch(
             .{ .partition_id = self.partition_id },
             null,
         ) catch |err| {
@@ -70,7 +95,7 @@ const PartitionSendTask = struct {
             self.ctx.results[self.index] = error.TestUnexpectedResult;
             return;
         }
-        self.ctx.producer.send(batch, null) catch |err| {
+        producer.send(batch, null) catch |err| {
             self.ctx.results[self.index] = err;
         };
     }
@@ -85,17 +110,19 @@ test "one client attaches senders to every partition concurrently with zero fail
 
     var client = try eventhubs.Client.fromConnectionString(gpa, io, cfg.connection_string, .{});
     defer client.deinit();
-    var producer = try eventhubs.ProducerClient.init(gpa, io, client);
-    defer producer.deinit();
 
     const run_id = try harness.runId(gpa, io);
     defer gpa.free(run_id);
 
     // The partition ids come from the hub properties, never from a
-    // hard-coded count.
+    // hard-coded count. The read runs first, so the connection is open and
+    // only the sender attaches and the CBS authorizations overlap.
     var props = try client.getEventHubProperties(null);
     defer props.deinit(gpa);
-    try testing.expect(props.partition_ids.len > 0);
+    // The guard needs more than one partition: with one partition there is
+    // no concurrency across partitions to guard (the Rust reference asserts
+    // the same).
+    try testing.expect(props.partition_ids.len > 1);
 
     // One task per partition, all attached at once on the one connection.
     // The per-connection CBS authorization mutex serializes the token
@@ -106,7 +133,9 @@ test "one client attaches senders to every partition concurrently with zero fail
     @memset(results, null);
 
     var ctx = PartitionSendCtx{
-        .producer = producer,
+        .client = client,
+        .gpa = gpa,
+        .io = io,
         .run_id = run_id,
         .results = results,
     };
