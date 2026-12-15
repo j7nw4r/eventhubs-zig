@@ -80,6 +80,15 @@
 //! credential, and its copies of the endpoint and the hub name. Free the
 //! producer before the client. An `EventDataBatch` owns its path copy and
 //! frees it with `deinit`; the partition key slice stays the caller's.
+//!
+//! The sender cache owns one entry per destination path. An entry owns
+//! the sender plus a pin count: every borrower of a sender pins it, and
+//! the last release of a retired entry frees it (issue #83). The
+//! recovery retires the failed entry instead of freeing it, so a send
+//! that is still in flight on another task keeps valid memory, and the
+//! address of a retired sender stays out of reach of the fresh attach.
+//! Every borrow releases on the success, the error, and the retry path
+//! alike; a borrow that never releases would retain the sender forever.
 
 const std = @import("std");
 const amqp = @import("amqp");
@@ -334,13 +343,36 @@ const DelegatedCredential = struct {
 };
 
 // -------------------------------------------------------------------------
-// The producer client
+// The sender cache entry
 // -------------------------------------------------------------------------
 
 /// One attached sender, keyed by its destination path in the sender map.
+///
+/// The map holds one heap pointer per path, and the entry owns the sender
+/// plus the pin count that keeps the sender alive while any borrower holds
+/// it (issue #83). The entry starts with the pin of the map, and every
+/// borrower of the sender takes one more pin. The recovery retires the
+/// entry: the detach runs, the entry leaves the map, and the pin of the
+/// map drops. A retired entry is out of the map, so no new borrower can
+/// reach it, and the sender survives until the last pin release, which
+/// runs the `deinit` of the sender and frees the entry. The deferred free
+/// closes both lifetime hazards of the shared sender: a send that is
+/// still in flight on another task keeps valid memory, and the address of
+/// the sender stays out of reach of the fresh attach while a borrow holds
+/// it, so the pointer comparison of the recovery never confuses the
+/// retired sender with a fresh one.
 const SenderEntry = struct {
+    /// The attached sender. The last pin release of a retired entry runs
+    /// its `deinit` and frees the entry.
     sender: *amqp.Sender,
+    /// The number of live pins: the pin of the map plus one per borrow.
+    /// Mutated only under `senders_mutex`, so no atomics are needed.
+    pins: usize,
 };
+
+// -------------------------------------------------------------------------
+// The producer client
+// -------------------------------------------------------------------------
 
 /// The producer client: one sender per destination path, on the session of
 /// the client it borrows.
@@ -356,8 +388,10 @@ pub const ProducerClient = struct {
     /// The lock that serializes the sender map, so two tasks that build a
     /// batch for the same path never attach two senders.
     senders_mutex: Io.Mutex,
-    /// One sender per destination path. The map owns every key.
-    senders: std.StringHashMapUnmanaged(SenderEntry) = .empty,
+    /// One sender per destination path. The map owns every key and one
+    /// pin of every entry; the value is a heap pointer, so a retired
+    /// entry outlives its map slot while a borrow holds it.
+    senders: std.StringHashMapUnmanaged(*SenderEntry) = .empty,
     /// The audiences the producer authorized over CBS, in attach order.
     /// `deinit` removes each one from the CBS registry before it frees the
     /// shim credential.
@@ -402,9 +436,11 @@ pub const ProducerClient = struct {
     /// handles the client owns.
     pub fn deinit(self: *ProducerClient) void {
         var entries = self.senders.valueIterator();
-        while (entries.next()) |entry| {
+        while (entries.next()) |value| {
+            const entry = value.*;
             entry.sender.detach(.{}) catch {};
             entry.sender.deinit();
+            self.gpa.destroy(entry);
         }
         var keys = self.senders.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
@@ -448,9 +484,12 @@ pub const ProducerClient = struct {
         errdefer self.gpa.free(path);
 
         // The sender attaches here, on the first batch for the path, so a
-        // batch that cannot be sized never reaches the caller.
-        const sender = try self.senderFor(path);
-        const max = try resolveMaxSize(options.max_size, sender.maxMessageSize(), diag);
+        // batch that cannot be sized never reaches the caller. The borrow
+        // releases when the batch is built: the sizing read is the only
+        // use of the sender on this path.
+        const borrow = try self.senderFor(path);
+        defer self.releaseSender(borrow);
+        const max = try resolveMaxSize(options.max_size, borrow.sender.maxMessageSize(), diag);
 
         const batch = try self.gpa.create(EventDataBatch);
         batch.* = .{
@@ -479,8 +518,11 @@ pub const ProducerClient = struct {
         if (self.client.internals().closed) return error.ClientClosed;
 
         // The sender is looked up before the envelope is built, so an
-        // attach failure leaves the batch untouched.
-        const sender = try self.senderFor(batch.path);
+        // attach failure leaves the batch untouched. The borrow releases
+        // on every exit until the retry loop takes it over.
+        const borrow = try self.senderFor(batch.path);
+        var handed_off = false;
+        defer if (!handed_off) self.releaseSender(borrow);
 
         var envelope = try batch.batch.takeEnvelope();
         defer envelope.deinit();
@@ -492,14 +534,17 @@ pub const ProducerClient = struct {
         // The single-send size check: the link max refuses an oversized
         // payload before the wire does. A link that reports no max means
         // "no limit", and the check is skipped (fold r-producer F4).
-        if (sender.maxMessageSize()) |max| {
+        if (borrow.sender.maxMessageSize()) |max| {
             if (sink.written().len > max) {
                 if (diag) |d| d.noteSizeViolation(sink.written().len, max);
                 return error.MessageSizeExceeded;
             }
         }
 
-        try self.sendWithRetry(sender, batch.path, sink.written(), envelope.format, diag);
+        // The retry loop takes the borrow over: it releases the current
+        // sender on every exit, the recovery swaps included.
+        handed_off = true;
+        try self.sendWithRetry(borrow, batch.path, sink.written(), envelope.format, diag);
     }
 
     /// Sends every event as one batch, and nothing goes on the wire unless
@@ -545,27 +590,33 @@ pub const ProducerClient = struct {
         const path = try destinationPath(self.gpa, intern.event_hub, partition_id);
         defer self.gpa.free(path);
 
-        const sender = try self.senderFor(path);
+        // The borrow releases on every exit until the retry loop takes it
+        // over, exactly like the batch send.
+        const borrow = try self.senderFor(path);
+        var handed_off = false;
+        defer if (!handed_off) self.releaseSender(borrow);
 
         var sink: std.Io.Writer.Allocating = .init(self.gpa);
         defer sink.deinit();
         try message.encode(&sink.writer);
 
-        if (sender.maxMessageSize()) |max| {
+        if (borrow.sender.maxMessageSize()) |max| {
             if (sink.written().len > max) {
                 if (diag) |d| d.noteSizeViolation(sink.written().len, max);
                 return error.MessageSizeExceeded;
             }
         }
 
-        try self.sendWithRetry(sender, path, sink.written(), amqp.message.message_format, diag);
+        handed_off = true;
+        try self.sendWithRetry(borrow, path, sink.written(), amqp.message.message_format, diag);
     }
 
     // ---------------------------------------------------------------------
     // The internals
     // ---------------------------------------------------------------------
 
-    /// Returns the sender of `path`, attaching it on first use.
+    /// Returns the borrow of the sender of `path`, attaching it on first
+    /// use.
     ///
     /// The attach runs under the sender map lock, so two tasks that need
     /// the same path attach one sender. Before the attach, the call
@@ -574,7 +625,12 @@ pub const ProducerClient = struct {
     /// remove it from the registry. The attach frame carries the
     /// .NET-derived link properties (fold r-core F10: a remote that ignores
     /// them is not an error).
-    fn senderFor(self: *ProducerClient, path: []const u8) anyerror!*amqp.Sender {
+    ///
+    /// The caller owns the borrow: it releases it with `releaseSender`
+    /// when the send path is done with the sender. Every borrow releases,
+    /// on the success, the error, and the retry path alike; a borrow that
+    /// never releases keeps the sender of a retired entry alive forever.
+    fn senderFor(self: *ProducerClient, path: []const u8) anyerror!*SenderEntry {
         self.senders_mutex.lockUncancelable(self.io);
         defer self.senders_mutex.unlock(self.io);
         return self.senderForLocked(path);
@@ -584,9 +640,15 @@ pub const ProducerClient = struct {
     /// lookup, the attach, and the put form one critical section. The
     /// recovery path of `recoverSender` runs the same body under the same
     /// lock acquisition, so a recovery and a first attach never interleave
-    /// on the map.
-    fn senderForLocked(self: *ProducerClient, path: []const u8) anyerror!*amqp.Sender {
-        if (self.senders.get(path)) |entry| return entry.sender;
+    /// on the map. A hit takes the pin of the borrow; a fresh entry starts
+    /// with the pin of the map and the pin of the caller. A retired entry
+    /// is never here: the recovery removes it from the map before it
+    /// retires, so a lookup only reaches a live entry.
+    fn senderForLocked(self: *ProducerClient, path: []const u8) anyerror!*SenderEntry {
+        if (self.senders.get(path)) |entry| {
+            entry.pins += 1;
+            return entry;
+        }
 
         // The connection level of the recovery of design.md step 20: a
         // dead bundle re-dials here, so the attach lands on a live
@@ -622,49 +684,99 @@ pub const ProducerClient = struct {
 
         const key = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(key);
-        try self.senders.put(self.gpa, key, .{ .sender = sender });
-        return sender;
+        const entry = try self.gpa.create(SenderEntry);
+        errdefer self.gpa.destroy(entry);
+        entry.* = .{
+            .sender = sender,
+            // The map holds one pin, and the caller of this function
+            // holds the second: the borrow the function returns.
+            .pins = 2,
+        };
+        try self.senders.put(self.gpa, key, entry);
+        return entry;
+    }
+
+    /// Releases one borrow of `entry`, taken with `senderFor`.
+    ///
+    /// The pin drops under the sender map lock. The release that drops the
+    /// last pin runs the `deinit` of the sender and frees the entry: only
+    /// a retired entry can reach zero, because the pin of the map holds
+    /// every entry in the map above zero, and the recovery drops the map
+    /// pin when it retires the entry. The last release is the single caller
+    /// that frees the sender, so the `deinit` contract of the sender holds:
+    /// no other call runs on it. The free runs outside the map lock, so a
+    /// teardown never holds the cache. The session is still alive at the
+    /// release: the producer frees before the client, and a dead session
+    /// keeps its retired bundle until the client teardown.
+    fn releaseSender(self: *ProducerClient, entry: *SenderEntry) void {
+        std.debug.assert(entry.pins > 0);
+        self.senders_mutex.lockUncancelable(self.io);
+        entry.pins -= 1;
+        const last = entry.pins == 0;
+        self.senders_mutex.unlock(self.io);
+
+        if (last) {
+            entry.sender.deinit();
+            self.gpa.destroy(entry);
+        }
     }
 
     /// Recovers the send path after a link level failure: the failed
-    /// sender dies, its map entry drops, the client ensures the
+    /// entry retires, its map slot drops, the client ensures the
     /// connection, and a fresh sender attaches through the normal path,
     /// which re-authorizes the audience over CBS before the attach. The
     /// invalidation matrix of owner decision D28 clears the sender and
     /// session caches on every reconnect action; the producer cache is
     /// this map entry, and the CBS re-authorization covers the connection
-    /// level clear. Returns the fresh sender.
+    /// level clear. Returns the borrow of the fresh sender.
     ///
     /// The whole recovery runs under the sender map lock: the lookup of
-    /// the dead entry, its removal, and the re-attach form one critical
+    /// the dead entry, its retirement, and the re-attach form one critical
     /// section, so no other task observes a half recovered cache, and no
     /// second task attaches or hands out a sender for the path while the
     /// recovery runs. The lock order matches the attach path: the sender
     /// map first, then the redial mutex of `ensureLive`, then the locks
     /// of the sender. `path` is the destination the failed send targets:
     /// the caller owns it, and it lives until the call returns.
-    fn recoverSender(self: *ProducerClient, path: []const u8, failed: *amqp.Sender) anyerror!*amqp.Sender {
+    ///
+    /// The failed entry does not die here (issue #83): the recovery
+    /// detaches it, drops it from the map, and releases the pin of the
+    /// map, but the sender itself survives until the last borrower
+    /// releases it. A send that is still in flight on another task keeps
+    /// valid memory, and the address of the sender stays out of reach of
+    /// the fresh attach, so the entry comparison below never confuses the
+    /// retired sender with a fresh one. `failed` is the borrow of the
+    /// calling task: the caller releases it after the call, alongside the
+    /// fresh borrow the recovery hands back.
+    fn recoverSender(
+        self: *ProducerClient,
+        path: []const u8,
+        failed: *SenderEntry,
+    ) anyerror!*SenderEntry {
         self.senders_mutex.lockUncancelable(self.io);
         defer self.senders_mutex.unlock(self.io);
 
-        // The failed sender is the map entry of the path when this task
-        // owns the recovery: the link is dead, the entry dies with it,
-        // and the local free runs while the session is still alive: the
-        // link gives its handle back to the session, so it cannot
-        // outlive the session. The audience stays authorized: the CBS
-        // token outlives the link, and the fresh attach re-authorizes it
-        // anyway.
+        // The failed entry is the map entry of the path when this task
+        // owns the recovery: the link is dead, and the entry retires with
+        // it. The detach is best effort, and the link gives its handle
+        // back to the session. The sender outlives the entry: the last
+        // borrower release frees it. The audience stays authorized: the
+        // CBS token outlives the link, and the fresh attach re-authorizes
+        // it anyway.
         if (self.senders.get(path)) |entry| {
-            if (entry.sender != failed) {
-                // A concurrent recovery already dropped the failed
-                // sender and attached the fresh one the entry holds:
-                // the failed sender is dead and freed, and no call
-                // touches it.
-                return entry.sender;
+            if (entry != failed) {
+                // A concurrent recovery already retired the failed entry
+                // and attached the fresh one the map holds: the failed
+                // sender stays alive until its last borrower releases it,
+                // and no call touches it here. The caller takes the fresh
+                // entry as its new borrow, so it takes a pin for it.
+                entry.pins += 1;
+                return entry;
             }
-            failed.detach(.{}) catch {};
-            failed.deinit();
+            failed.sender.detach(.{}) catch {};
             if (self.senders.fetchRemove(path)) |removed| self.gpa.free(removed.key);
+            // The pin of the map drops with the entry leaving the map.
+            failed.pins -= 1;
         }
 
         // The connection level of the recovery of design.md step 20: a
@@ -691,12 +803,16 @@ pub const ProducerClient = struct {
     /// exhaustion the diagnostic carries the delivery-may-have-occurred
     /// caveat, because the last attempt may still reach the service. Every
     /// give-up emits exactly one structured lifecycle event (fold E8).
-    /// `path` is the destination of the send: the recovery layer of step
-    /// 20 re-attaches the sender of `path`, so the call carries it even
-    /// though the send already holds the sender.
+    /// `first` is the borrow of the current sender, and the loop owns it:
+    /// it releases the borrow of the current sender on every exit, success
+    /// and error alike, and a recovery swaps the borrow: the retired entry
+    /// releases before the fresh one takes over. `path` is the destination
+    /// of the send: the recovery layer of step 20 re-attaches the sender
+    /// of `path`, so the call carries it even though the send already
+    /// holds the sender.
     fn sendWithRetry(
         self: *ProducerClient,
-        sender: *amqp.Sender,
+        first: *SenderEntry,
         path: []const u8,
         payload: []const u8,
         format: u32,
@@ -704,15 +820,19 @@ pub const ProducerClient = struct {
     ) anyerror!void {
         var attempt: u8 = 0;
         const start_ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
-        var live = sender;
+        var live = first;
+        // The borrow of the current sender releases on every exit of the
+        // loop. The defer reads `live` when it runs, so a recovery swap
+        // releases the fresh borrow at the end.
+        defer self.releaseSender(live);
 
         while (true) {
             var failure: ?Failure = null;
-            if (live.send(payload, .{ .message_format = format })) |result| {
+            if (live.sender.send(payload, .{ .message_format = format })) |result| {
                 defer result.deinit();
                 failure = outcomeFailure(result.outcome);
             } else |err| {
-                failure = classifySendError(err, live, payload.len);
+                failure = classifySendError(err, live.sender, payload.len);
             }
 
             const f = failure orelse {
@@ -742,11 +862,14 @@ pub const ProducerClient = struct {
                     attempt += 1;
                 },
                 // The recovery layer of design.md step 20: the failed
-                // sender dies and a fresh one attaches, with no backoff.
-                // The batch is resent on the fresh link; at-least-once
-                // means a retry can duplicate an event.
+                // entry retires and a fresh one attaches, with no
+                // backoff. The retired borrow releases before the fresh
+                // one takes over; the batch is resent on the fresh link;
+                // at-least-once means a retry can duplicate an event.
                 .recover => {
-                    live = try self.recoverSender(path, live);
+                    const fresh = try self.recoverSender(path, live);
+                    self.releaseSender(live);
+                    live = fresh;
                     attempt += 1;
                 },
                 .retries_exhausted => {
