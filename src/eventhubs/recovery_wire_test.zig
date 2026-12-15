@@ -1684,3 +1684,305 @@ test "two sends on one path recover together after a forced detach" {
     // re-dial ran, and wire two never opened.
     try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
 }
+
+// -------------------------------------------------------------------------
+// The sender lifetime after a recovery (issue #83)
+// -------------------------------------------------------------------------
+
+/// An allocator that records the addresses it frees, with a sequence
+/// number per free.
+///
+/// The issue #83 tests ask it one question: was the address of a retired
+/// sender freed since a marker the test took before the sender attached?
+/// The sequence number keeps the answer immune to address reuse: a free
+/// that predates the marker cannot describe the sender, and a sender that
+/// was freed and whose address a later allocation reused still carries
+/// its free. The allocator delegates every operation to the testing
+/// allocator, so the leak check of the test still runs.
+const TrackingAllocator = struct {
+    io: Io,
+    inner: std.mem.Allocator,
+    mutex: Io.Mutex = .init,
+    /// The number of frees recorded so far. Every free takes the next
+    /// number, so a marker compares against a total order.
+    seq: usize = 0,
+    freed: std.ArrayListUnmanaged(FreeRecord) = .empty,
+
+    const FreeRecord = struct {
+        addr: usize,
+        seq: usize,
+    };
+
+    fn init(io: Io, inner: std.mem.Allocator) TrackingAllocator {
+        return .{ .io = io, .inner = inner };
+    }
+
+    /// The allocator interface the code under test runs on.
+    fn allocator(self: *TrackingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocImpl,
+            .resize = resizeImpl,
+            .remap = remapImpl,
+            .free = freeImpl,
+        } };
+    }
+
+    /// A marker of the free sequence: a test takes it before the sender
+    /// it watches attaches, and asks `wasFreedSince` about the frees
+    /// after it.
+    fn freeMark(self: *TrackingAllocator) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.seq;
+    }
+
+    /// True when `addr` was freed after the marker `mark`.
+    fn wasFreedSince(self: *TrackingAllocator, addr: usize, mark: usize) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.freed.items) |record| {
+            if (record.addr == addr and record.seq > mark) return true;
+        }
+        return false;
+    }
+
+    fn allocImpl(
+        ptr: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *TrackingAllocator = @ptrCast(@alignCast(ptr));
+        return std.mem.Allocator.rawAlloc(self.inner, len, alignment, ret_addr);
+    }
+
+    fn resizeImpl(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *TrackingAllocator = @ptrCast(@alignCast(ptr));
+        return std.mem.Allocator.rawResize(self.inner, memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapImpl(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *TrackingAllocator = @ptrCast(@alignCast(ptr));
+        return std.mem.Allocator.rawRemap(self.inner, memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeImpl(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) void {
+        const self: *TrackingAllocator = @ptrCast(@alignCast(ptr));
+        self.mutex.lockUncancelable(self.io);
+        // The record list allocates through the inner allocator, so a
+        // failed append drops the record but never the block itself.
+        self.seq += 1;
+        self.freed.append(self.inner, .{
+            .addr = @intFromPtr(memory.ptr),
+            .seq = self.seq,
+        }) catch {};
+        self.mutex.unlock(self.io);
+        std.mem.Allocator.rawFree(self.inner, memory, alignment, ret_addr);
+    }
+};
+
+test "a retired sender survives until its last borrower releases it" {
+    const gpa_inner = testing.allocator;
+    const io = testing.io;
+    var tracker = TrackingAllocator.init(io, gpa_inner);
+    defer tracker.freed.deinit(tracker.inner);
+    const gpa = tracker.allocator();
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // The script of the wire: the handshake, the first attach answer, the
+    // credit flow, the two transfers of the two borrowers, the forced
+    // detach that kills the shared link, the recovery detach, the recovery
+    // attach answer, the credit flow of the fresh link, the two accepted
+    // dispositions of the two resends, and the detach answer of the deinit
+    // detach.
+    var script = Script.init(gpa);
+    defer script.list.deinit(gpa);
+    try script.addHandshake();
+    const attach1_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const forced_detach_at = script.here();
+    try script.addForcedDetach();
+    const attach2_at = script.here();
+    try script.addSenderAttachAnswer();
+    try script.addRemoteFlow(10);
+    const disposition2_at = script.here();
+    try script.addAcceptedDisposition(2);
+    const disposition3_at = script.here();
+    try script.addAcceptedDisposition(3);
+    try script.addDetachAnswer();
+
+    // The gates, in script order: the begin answer opens after the open
+    // and begin frames; the two attach answers are manual (the test
+    // patches the generated names); the forced detach opens after the two
+    // transfers (the fifth frame); the two dispositions open after the two
+    // resends (the eighth and ninth frames); the final detach answer opens
+    // after the deinit detach (the tenth frame).
+    var gates = [_]Gate{
+        .{ .at = script.begin_at, .after_frames = 2 },
+        .{ .at = attach1_at, .after_frames = Gate.manual },
+        .{ .at = forced_detach_at, .after_frames = 5 },
+        .{ .at = attach2_at, .after_frames = Gate.manual },
+        .{ .at = disposition2_at, .after_frames = 8 },
+        .{ .at = disposition3_at, .after_frames = 9 },
+        .{ .at = script.detach_at, .after_frames = 10 },
+    };
+    // Wire two: unused by this test, but the fixture needs it.
+    var script2 = Script.init(gpa);
+    defer script2.list.deinit(gpa);
+    try script2.addHandshake();
+    var gates2 = [_]Gate{.{ .at = script2.begin_at, .after_frames = 2 }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, io, try script.bytes(), &gates, try script2.bytes(), &gates2);
+    defer fixture.deinit(gpa);
+
+    const producer = try producer_mod.ProducerClient.init(gpa, io, fixture.client);
+    defer producer.deinit();
+
+    // The two tasks: both target the hub path, so both borrow the one
+    // sender of the path. The forced detach kills the shared link while
+    // both sends wait for the disposition, and both sends recover.
+    const SendRun = struct {
+        producer: *producer_mod.ProducerClient,
+        result: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var batch = self.producer.createBatch(.{}, null) catch |err| {
+                self.result = err;
+                return;
+            };
+            defer batch.deinit();
+            const added = batch.tryAdd(.{ .body = "the-batch" }) catch |err| {
+                self.result = err;
+                return;
+            };
+            if (!added) {
+                self.result = error.TestUnexpectedResult;
+                return;
+            }
+            self.producer.send(batch, null) catch |err| {
+                self.result = err;
+            };
+        }
+    };
+
+    // The free marker goes before the first task starts: the old sender
+    // attaches inside it, so every free that predates the marker belongs
+    // to the fixture setup and cannot describe the sender. The observation
+    // below compares against the marker, which keeps it immune to the
+    // underlying allocator reusing a setup address for the sender.
+    const free_mark = tracker.freeMark();
+
+    var run_a: SendRun = .{ .producer = producer };
+    var future_a = try io.concurrent(SendRun.run, .{&run_a});
+
+    // The first attach: patch the scripted answer with the name the code
+    // under test generated.
+    try waitForFrames(io, &fixture.counter, 3);
+    const name1 = try attachNameOnWire(gpa, fixture.mock.sent(), 1);
+    defer gpa.free(name1);
+    try patchAttachName(fixture.script, name1);
+    gates[1].event.set(io);
+
+    // The first transfer lands, so the sender sits in the map: the second
+    // task finds it and borrows the same sender instead of attaching
+    // again. The test reads the sender pointer here, before the second
+    // transfer can open the detach gate: the entry cannot be retired yet,
+    // because the second send has not started.
+    try waitForFrames(io, &fixture.counter, 4);
+    const old_sender = producer.senders.get(test_hub).?.sender;
+    const old_addr = @intFromPtr(old_sender);
+    var run_b: SendRun = .{ .producer = producer };
+    var future_b = try io.concurrent(SendRun.run, .{&run_b});
+
+    // The second transfer lands, and the forced detach gate opens after
+    // it: the shared link dies while both sends wait for the disposition.
+    try waitForFrames(io, &fixture.counter, 5);
+
+    // One of the two tasks owns the recovery and writes the re-attach;
+    // the other blocks on the sender map lock and cannot leave its retry
+    // loop until the recovery finishes, so both borrows provably outlive
+    // the recovery. The wait below reads the wire directly instead of the
+    // frame counter: the recovery detach frame depends on which task wins
+    // the race to write it, the router and the recovery, so the frame
+    // model is not stable across schedulers. The second attach frame, in
+    // contrast, is written only inside the recovery re-attach, and the
+    // peer answer of it stays gated, so the frame proves the recovery
+    // runs and holds the map lock while the gate stays closed. The
+    // observation is the negative test of issue #83: before the fix the
+    // recovery frees the sender before it re-attaches, so the observation
+    // is false once the frame lands; after the fix the sender is retired,
+    // not freed, and stays alive until the last release. The test
+    // captures the observation now, then opens the gate and awaits both
+    // tasks before asserting it, so the teardown never runs underneath a
+    // live task.
+    var name2: ?[]const u8 = null;
+    var waited: usize = 0;
+    while (name2 == null) : (waited += 1) {
+        if (waited == 5000) return error.Timeout;
+        name2 = attachNameOnWire(gpa, fixture.mock.sent(), 2) catch null;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const fresh_name = name2.?;
+    defer gpa.free(fresh_name);
+    try patchAttachName(fixture.script, fresh_name);
+    const old_still_live = !tracker.wasFreedSince(old_addr, free_mark);
+
+    // The recovery completes: the resend lands on the fresh link, and the
+    // blocked borrower rides the fresh entry too.
+    gates[3].event.set(io);
+
+    future_a.await(io);
+    future_b.await(io);
+
+    // The retired sender stayed alive while both borrowers held it.
+    try testing.expect(old_still_live);
+
+    // Both sends recovered and succeeded: one task re-attached the fresh
+    // sender, and the other found it in the map and rode it.
+    try testing.expectEqual(@as(?anyerror, null), run_a.result);
+    try testing.expectEqual(@as(?anyerror, null), run_b.result);
+
+    // The cache holds the one sender of the path: the recovery replaced
+    // the retired entry once, and the second borrower found the fresh
+    // entry. No sender attached twice.
+    try testing.expectEqual(@as(usize, 1), producer.senders.count());
+
+    // The deferred free ran: the last borrower release freed the retired
+    // sender, so the retention is bounded. The leak check of the test
+    // covers the rest.
+    try testing.expect(tracker.wasFreedSince(old_addr, free_mark));
+
+    // The wire saw two attaches (the initial and the recovery) and four
+    // transfers (the two first sends and the two resends). The CBS
+    // authorized twice: the second task found the sender in the map and
+    // authorized nothing.
+    var sent = try SentFrames.parse(gpa, fixture.mock.sent());
+    defer sent.deinit();
+    try testing.expectEqual(@as(usize, 2), sent.count(.attach));
+    try testing.expectEqual(@as(usize, 4), sent.count(.transfer));
+    try testing.expectEqual(@as(usize, 2), fixture.cbs_transport.puts);
+
+    // The connection stayed alive: the forced detach was link level, no
+    // re-dial ran, and wire two never opened.
+    try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
+}
