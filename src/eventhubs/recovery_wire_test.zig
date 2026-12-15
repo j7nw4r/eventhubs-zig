@@ -1912,6 +1912,15 @@ test "a retired sender survives until its last borrower releases it" {
     defer gpa.free(fresh_name);
     try patchAttachName(fixture.script, fresh_name);
     const old_still_live = !tracker.wasFreed(old_addr);
+    // DIAGNOSTIC (temporary, issue #83 macOS investigation)
+    std.debug.print("DIAG capture: counter={d} puts={d} map_count={d} freed={any} result_a={any} result_b={any}\n", .{
+        fixture.counter.frames.load(.acquire),
+        fixture.cbs_transport.puts,
+        producer.senders.count(),
+        tracker.wasFreed(old_addr),
+        run_a.result,
+        run_b.result,
+    });
 
     // The recovery completes: the resend lands on the fresh link, and the
     // blocked borrower rides the fresh entry too.
@@ -1919,6 +1928,16 @@ test "a retired sender survives until its last borrower releases it" {
 
     future_a.await(io);
     future_b.await(io);
+
+    // DIAGNOSTIC (temporary, issue #83 macOS investigation)
+    std.debug.print("DIAG done: counter={d} puts={d} map_count={d} freed={any} result_a={any} result_b={any}\n", .{
+        fixture.counter.frames.load(.acquire),
+        fixture.cbs_transport.puts,
+        producer.senders.count(),
+        tracker.wasFreed(old_addr),
+        run_a.result,
+        run_b.result,
+    });
 
     // The retired sender stayed alive while both borrowers held it.
     try testing.expect(old_still_live);
