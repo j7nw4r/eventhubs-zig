@@ -1001,23 +1001,25 @@ pub const Session = struct {
         errdefer self.gpa.free(owned_name);
 
         try self.links.ensureUnusedCapacity(self.gpa, 1);
-        self.links.putAssumeCapacity(handle, .{
-            .name = owned_name,
-            .input_handle = null,
-            .queue = queue,
-        });
         // The router task binds the input handle without an allocator, so
         // the room for every bind that is still outstanding comes from
         // here. Concurrent attaches can leave several binds outstanding at
-        // once: each link that the remote peer has not answered yet consumes
-        // one entry of `input_handles` when its attach frame arrives, so the
-        // reservation counts every unbound link instead of reserving one.
-        var outstanding: usize = 0;
+        // once: this link and every link the remote peer has not answered
+        // yet consume one entry of `input_handles` when its attach frame
+        // arrives, so the reservation counts them all instead of one. The
+        // reservation runs before the link enters the map, so an error here
+        // frees the name and leaves no entry behind.
+        var outstanding: usize = 1;
         var unbound = self.links.valueIterator();
         while (unbound.next()) |entry| {
             if (entry.input_handle == null) outstanding += 1;
         }
         try self.input_handles.ensureUnusedCapacity(self.gpa, @intCast(outstanding));
+        self.links.putAssumeCapacity(handle, .{
+            .name = owned_name,
+            .input_handle = null,
+            .queue = queue,
+        });
 
         // The session can end while this call waits for the lock. Close the
         // queue of the new link here, or its reader waits for a frame that no
