@@ -124,6 +124,9 @@ pub const Ownership = struct {
             try gpa.dupe(u8, value)
         else
             null;
+        // The ETag copy below can fail after this one succeeds, so the
+        // owner id needs its own cleanup.
+        errdefer if (owner_id) |value| gpa.free(value);
         const etag = if (self.etag) |value|
             try gpa.dupe(u8, value)
         else

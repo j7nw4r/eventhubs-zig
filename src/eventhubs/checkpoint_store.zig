@@ -267,10 +267,19 @@ pub const InMemoryCheckpointStore = struct {
         // the two cannot drift apart: both rotate the ETag and stamp the
         // current time, the way the blob store does with the values the
         // service returns.
+        //
+        // From here the key is live: every error path frees it until the
+        // map takes it over, and nothing below may free it a second time.
+        errdefer self.gpa.free(key);
+
         var updated = try ownership.clone(self.gpa);
         errdefer updated.deinit(self.gpa);
+        // Allocate the replacement ETag before dropping the copied one, so
+        // an allocation failure cannot leave `updated.etag` pointing at
+        // freed memory for `updated.deinit` to free a second time.
+        const fresh_etag = try producer.newMessageId(self.gpa, self.io);
         if (updated.etag) |stale| self.gpa.free(stale);
-        updated.etag = try producer.newMessageId(self.gpa, self.io);
+        updated.etag = fresh_etag;
         updated.last_modified_time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
 
         // Hand the caller a copy it owns, allocated from its own allocator,
@@ -279,7 +288,6 @@ pub const InMemoryCheckpointStore = struct {
         errdefer for_caller.deinit(gpa);
 
         const gop = try self.ownerships.getOrPut(self.gpa, key);
-        errdefer self.gpa.free(key);
         if (gop.found_existing) {
             // The map keeps the key it already holds; drop the duplicate.
             self.gpa.free(key);
@@ -304,6 +312,9 @@ pub const InMemoryCheckpointStore = struct {
             // A lost claim is not a failure: skip that partition and keep
             // the claims this batch already made.
             if (try self.claimOne(ownership, gpa)) |claimed| {
+                // Guard the record until the list takes it: a failed grow
+                // would otherwise leave it allocated and unreferenced.
+                errdefer claimed.deinit(gpa);
                 try list.append(gpa, claimed);
             }
         }
@@ -334,7 +345,11 @@ pub const InMemoryCheckpointStore = struct {
         var it = self.checkpoints.iterator();
         while (it.next()) |entry| {
             if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) {
-                try list.append(gpa, try entry.value_ptr.clone(gpa));
+                const item = try entry.value_ptr.clone(gpa);
+                // Guard the record until the list takes it: a failed grow
+                // would otherwise leave it allocated and unreferenced.
+                errdefer item.deinit(gpa);
+                try list.append(gpa, item);
             }
         }
         std.mem.sort(Checkpoint, list.items, {}, byPartitionId);
@@ -357,7 +372,11 @@ pub const InMemoryCheckpointStore = struct {
         var it = self.ownerships.iterator();
         while (it.next()) |entry| {
             if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) {
-                try list.append(gpa, try entry.value_ptr.clone(gpa));
+                const item = try entry.value_ptr.clone(gpa);
+                // Guard the record until the list takes it: a failed grow
+                // would otherwise leave it allocated and unreferenced.
+                errdefer item.deinit(gpa);
+                try list.append(gpa, item);
             }
         }
         std.mem.sort(Ownership, list.items, {}, byPartitionIdOwnership);
@@ -838,4 +857,64 @@ test "the checkpoint store interface owns and frees the store" {
 
     // The interface deinit consumes the heap object; no second deinit.
     iface.deinit();
+}
+
+// The sweep below is the regression test for the allocation-failure review
+// items: every allocation the claim path makes fails once, in turn, and the
+// path must surface the failure as error.OutOfMemory without a double free
+// (the debug backing allocator catches it) and without a leak (the leak
+// check catches it).
+
+test "the claim path survives an induced allocation failure" {
+    // Sweep one: a first claim, which copies no ETag.
+    for (0..48) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        const gpa = failing.allocator();
+
+        const store = InMemoryCheckpointStore.init(gpa, testing.io) catch |err| {
+            // Index 0 fails the store object itself; that path is clean.
+            try testing.expect(err == error.OutOfMemory);
+            continue;
+        };
+        const iface = store.checkpointStore();
+
+        const result = iface.claimOwnership(&.{ownershipFor("0", "owner-a")}, gpa);
+        if (result) |claimed_list| {
+            // The induced failure did not land in this path.
+            defer freeOwnerships(claimed_list, gpa);
+            try testing.expectEqual(@as(usize, 1), claimed_list.len);
+        } else |err| {
+            try testing.expect(err == error.OutOfMemory);
+        }
+
+        iface.deinit();
+    }
+
+    // Sweep two: a renewal, which copies the caller's ETag before it
+    // rotates. A failure between the copy and the rotation is the window a
+    // double free hides in, so each iteration seeds a fresh store with a
+    // healthy claim and then renews it under one induced failure.
+    for (0..48) |delta| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        const gpa = failing.allocator();
+
+        const store = try InMemoryCheckpointStore.init(gpa, testing.io);
+        const iface = store.checkpointStore();
+        const seed = try iface.claimOwnership(&.{ownershipFor("0", "owner-a")}, gpa);
+        defer freeOwnerships(seed, gpa);
+
+        failing.fail_index = failing.alloc_index + delta;
+        const result = iface.claimOwnership(&.{seed[0]}, gpa);
+        if (result) |renewed| {
+            // The induced failure did not land in this path.
+            defer freeOwnerships(renewed, gpa);
+            try testing.expectEqual(@as(usize, 1), renewed.len);
+        } else |err| {
+            try testing.expect(err == error.OutOfMemory);
+        }
+
+        iface.deinit();
+    }
 }
