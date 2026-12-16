@@ -1023,9 +1023,13 @@ pub const Session = struct {
 
         // The session can end while this call waits for the lock. Close the
         // queue of the new link here, or its reader waits for a frame that no
-        // task can send.
+        // task can send. The entry leaves the table before the return: the
+        // errdefer above frees the name, and an entry that stayed in the map
+        // would hand the freed name to the next name lookup, and `deinit`
+        // would free it a second time.
         if (self.failure()) |f| {
             queue.close(self.io);
+            _ = self.links.remove(handle);
             return f.err;
         }
         return handle;
@@ -3667,6 +3671,85 @@ const AttachTask = struct {
     }
 };
 
+/// An allocator that ends the session on its first allocation after the test
+/// arms it.
+///
+/// The test gives it to the connection, so the session allocates through it,
+/// and it uses it to end the session inside `attachLink`: at the name
+/// allocation, which runs after the failure check at the top of the call and
+/// before the check that follows the insertion. That is the window a
+/// connection that dies mid-attach opens, and no frame can reach it from a
+/// test. The hook cannot call `Session.fail`, because `fail` takes
+/// `links_mutex`, and `attachLink` holds that lock across every allocation
+/// of the call. It writes the two fields `fail` publishes instead: the
+/// reason first, then the state that makes the reason readable.
+const EndOnAllocAllocator = struct {
+    child: Allocator,
+    /// The session the hook ends. Null until the test sets it.
+    session: ?*Session = null,
+    /// True until the first allocation consumes the one shot.
+    armed: std.atomic.Value(bool) = .init(false),
+
+    const vtable: Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn interface(self: *EndOnAllocAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn alloc(
+        ptr: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *EndOnAllocAllocator = @ptrCast(@alignCast(ptr));
+        if (self.armed.swap(false, .acq_rel)) {
+            if (self.session) |session| {
+                session.failure_err = error.ConnectionFailed;
+                session.state.store(Session.state_ended, .release);
+            }
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *EndOnAllocAllocator = @ptrCast(@alignCast(ptr));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *EndOnAllocAllocator = @ptrCast(@alignCast(ptr));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) void {
+        const self: *EndOnAllocAllocator = @ptrCast(@alignCast(ptr));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "concurrent attaches reserve input handle room for every outstanding bind" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3742,6 +3825,66 @@ test "concurrent attaches reserve input handle room for every outstanding bind" 
         try testing.expect(queue == task.queue);
     }
     try testing.expectEqual(@as(u32, link_count), session.input_handles.count());
+}
+
+test "an attach that finds the session ended leaves no entry in the link table" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    var storage: Storage = try .init(gpa, 4);
+    defer storage.deinit(gpa);
+
+    var link_buf: [1]Frame = undefined;
+    var link_queue: FrameQueue = .init(&link_buf);
+
+    var sink: Writer.Allocating = .init(gpa);
+    defer sink.deinit();
+    try scriptOpen(&sink);
+    const begin_at = sink.written().len;
+    try appendFrame(&sink, 0, remoteBegin(0), "");
+
+    var gates = [_]Gate{.{ .at = begin_at, .after_frames = 2 }};
+    var peer: Peer = .init(gpa, io, sink.written(), &gates, .wait);
+    defer peer.deinit();
+    const stream = peer.ready();
+
+    // The connection takes the hooked allocator, and the session takes the
+    // allocator of the connection, so the hook reaches the allocations of
+    // `attachLink`.
+    var ender: EndOnAllocAllocator = .{ .child = gpa };
+    const hooked = ender.interface();
+
+    const connection = try Connection.open(hooked, io, stream, .{});
+    defer connection.deinit();
+
+    const session = try Session.begin(connection, &storage, .{ .incoming_window = 4 });
+    defer session.deinit();
+
+    // Arm the hook: the next allocation ends the session. It lands on the
+    // name allocation of `attachLink`, which runs after the failure check at
+    // the top of the call and before the check that follows the insertion.
+    // The session therefore ends mid-attach, the way a connection that dies
+    // between the two checks ends it.
+    ender.session = session;
+    ender.armed.store(true, .release);
+
+    try testing.expectError(
+        error.ConnectionFailed,
+        session.attachLink("the-link", &link_queue),
+    );
+
+    // The post-insertion check saw the end of the session, and the error
+    // cleanup freed the name. The table must hold no entry: one that stayed
+    // would hand the freed name to the next name lookup, and `deinit` would
+    // free it a second time.
+    try testing.expectEqual(@as(usize, 0), session.links.count());
+    try testing.expectEqual(@as(usize, 0), session.input_handles.count());
+
+    // The teardown of the test frees the name exactly once, and the test
+    // binary fails on a leak or a double free, so the clean exit of this
+    // test is the proof that the failed attach left nothing behind.
 }
 
 test "a transfer that passes the window of the remote peer is refused" {
