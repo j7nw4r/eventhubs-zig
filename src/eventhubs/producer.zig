@@ -672,6 +672,7 @@ pub const ProducerClient = struct {
         errdefer {
             self.client.internals().cbs_client.deauthorize(audience);
             _ = self.audiences.pop();
+            self.gpa.free(audience);
         }
         try intern.cbs_client.authorize(audience, self.shim.value(), null);
 
