@@ -1986,3 +1986,49 @@ test "a retired sender survives until its last borrower releases it" {
     // re-dial ran, and wire two never opened.
     try testing.expectEqual(@as(usize, 0), fixture.mock2.sent().len);
 }
+
+// -------------------------------------------------------------------------
+// The audience leak of the authorize failure (issue #87)
+// -------------------------------------------------------------------------
+
+test "the authorize failure of the first attach frees the audience" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var watchdog = startWatchdog(io);
+    defer stopWatchdog(io, &watchdog);
+
+    // Wire one: the handshake. The first batch attaches its sender, and the
+    // CBS authorization of the audience runs before the attach frame, so a
+    // refused put token fails the attach before the wire carries it.
+    var script = Script.init(gpa);
+    defer script.list.deinit(gpa);
+    try script.addHandshake();
+    var gates = [_]Gate{.{ .at = script.begin_at, .after_frames = 2 }};
+
+    // Wire two: unused by this test, but the fixture needs it.
+    var script2 = Script.init(gpa);
+    defer script2.list.deinit(gpa);
+    try script2.addHandshake();
+    var gates2 = [_]Gate{.{ .at = script2.begin_at, .after_frames = 2 }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, io, try script.bytes(), &gates, try script2.bytes(), &gates2);
+    defer fixture.deinit(gpa);
+
+    const producer = try producer_mod.ProducerClient.init(gpa, io, fixture.client);
+    defer producer.deinit();
+
+    // The CBS fake refuses the token: the authorization of the first attach
+    // fails with Unauthorized.
+    fixture.cbs_transport.status_code = 401;
+
+    // The batch build attaches the sender, which authorizes the audience.
+    // The authorize fails, so the build returns the error, and the audience
+    // of the failed attempt must not outlive the call. The testing allocator
+    // reports a leak when the audience allocation stays allocated past the
+    // teardown of the test.
+    try testing.expectError(error.Unauthorized, producer.createBatch(.{}, null));
+
+    // The failed attempt left no audience record in the producer.
+    try testing.expectEqual(@as(usize, 0), producer.audiences.items.len);
+}
