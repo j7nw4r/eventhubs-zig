@@ -93,6 +93,16 @@ pub const consumer = @import("consumer.zig");
 /// recovery lifecycle logging of design.md step 20.
 pub const recoverable = @import("recoverable.zig");
 
+/// The checkpoint data models: the `Checkpoint` and `Ownership` records and
+/// the blob key builders with the lowercase ASCII fold. Milestone 5 (epic
+/// #40 E3, issue #73).
+pub const checkpoint_models = @import("checkpoint_models.zig");
+
+/// The checkpoint store interface: the `CheckpointStore` vtable and the
+/// in-memory reference implementation. Milestone 5 (epic #40 E3, issue
+/// #73).
+pub const checkpoint_store = @import("checkpoint_store.zig");
+
 /// The client facade type.
 pub const Client = client.Client;
 /// The options bag of the client facade.
@@ -125,6 +135,14 @@ pub const Credential = credential.Credential;
 pub const EventHubProperties = models.EventHubProperties;
 /// The partition properties model.
 pub const PartitionProperties = models.PartitionProperties;
+/// The checkpoint record model.
+pub const Checkpoint = checkpoint_models.Checkpoint;
+/// The ownership record model.
+pub const Ownership = checkpoint_models.Ownership;
+/// The checkpoint store interface type.
+pub const CheckpointStore = checkpoint_store.CheckpointStore;
+/// The in-memory checkpoint store.
+pub const InMemoryCheckpointStore = checkpoint_store.InMemoryCheckpointStore;
 
 test "the amqp module is wired in" {
     try std.testing.expectEqualStrings("1.0", amqp.protocol_version);
@@ -149,6 +167,8 @@ test {
     _ = buffered_producer;
     _ = consumer;
     _ = recoverable;
+    _ = checkpoint_models;
+    _ = checkpoint_store;
     // The wire-level recovery tests of design.md step 20 live in their own
     // file; the import from a test block registers them without compiling
     // the file into the library.
