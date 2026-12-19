@@ -54,7 +54,7 @@ pub const default_account_key =
 pub const container_var = "AZURITE_BLOB_CONTAINER";
 
 /// The errors of the container bootstrap that are not client errors.
-const ContainerError = error{
+pub const ContainerError = error{
     /// The container create request did not answer 201.
     ContainerCreateFailed,
 } || storage.blob.SendError || std.Uri.ParseError || Allocator.Error;
@@ -163,13 +163,13 @@ test "the blob client round trips against Azurite" {
 
 /// The value of `name`, or the default when the variable is absent. The
 /// caller frees the result.
-fn envOrDefault(gpa: Allocator, name: []const u8, default: []const u8) ![]u8 {
+pub fn envOrDefault(gpa: Allocator, name: []const u8, default: []const u8) ![]u8 {
     return try envAlloc(gpa, name) orelse try gpa.dupe(u8, default);
 }
 
 /// Returns the value of `name`, or null when the variable is absent. The
 /// caller frees the result.
-fn envAlloc(gpa: Allocator, name: []const u8) !?[]u8 {
+pub fn envAlloc(gpa: Allocator, name: []const u8) !?[]u8 {
     return testing.environ.getAlloc(gpa, name) catch |err| switch (err) {
         error.EnvironmentVariableMissing => null,
         else => |e| return e,
@@ -181,7 +181,8 @@ fn envAlloc(gpa: Allocator, name: []const u8) !?[]u8 {
 /// `PUT ?restype=container` itself. The canonicalized resource is the
 /// account name prefixed to the wire path, the rule the service recomputes:
 /// for the Azurite path shape the signed string carries the account twice.
-fn createContainer(
+/// The blob checkpoint store test of issue #75 reuses the bootstrap.
+pub fn createContainer(
     gpa: Allocator,
     io: Io,
     endpoint: []const u8,

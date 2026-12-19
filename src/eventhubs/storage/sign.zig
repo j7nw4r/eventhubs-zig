@@ -158,6 +158,9 @@ pub fn stringToSign(
     for (headers) |header| {
         if (!hasMsPrefix(header.name)) continue;
         const lowered = try lowerAscii(gpa, header.name);
+        // Guard the lowercased name until the list takes it: a failed grow
+        // would otherwise leave it allocated and unreferenced.
+        errdefer gpa.free(lowered);
         try ms_headers.append(gpa, .{ .name = lowered, .value = header.value });
     }
     std.mem.sort(LoweredHeader, ms_headers.items, {}, lowerNameLess);

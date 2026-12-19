@@ -658,8 +658,13 @@ pub const BlobClient = struct {
                 "x-ms-meta-{s}",
                 .{trimOws(entry.name)},
             );
-            try meta_names.append(self.gpa, name);
+            // Guard the name until the meta list takes it: a failed append
+            // would otherwise leave it allocated and unreferenced. The
+            // headers append runs first, so the guard covers every window
+            // before the meta list owns the name.
+            errdefer self.gpa.free(name);
             try headers.append(self.gpa, .{ .name = name, .value = trimOws(entry.value) });
+            try meta_names.append(self.gpa, name);
         }
         // The create-only condition: the call fails with a conflict when
         // the blob exists instead of overwriting it.
@@ -670,21 +675,27 @@ pub const BlobClient = struct {
         return parseWriteResult(self.gpa, response.headers);
     }
 
-    /// Replace the metadata of an existing blob, guarded by the `If-Match`
-    /// ETag: a stale ETag fails with `error.PreconditionFailed` instead of
-    /// overwriting a concurrent write. The returned ETag and last
+    /// Replace the metadata of an existing blob. A non-null `etag` guards
+    /// the write with the `If-Match` condition: a stale ETag fails with
+    /// `error.PreconditionFailed` instead of overwriting a concurrent
+    /// write. A null `etag` drops the condition: the write replaces the
+    /// metadata of whatever blob is there, the unconditional form the
+    /// checkpoint update of #75 uses, and a missing blob fails with
+    /// `error.ResourceNotFound` instead. The returned ETag and last
     /// modification time come from the response headers. A non-2xx answer
     /// fills `diag` when the caller passes one.
     pub fn setBlobMetadata(
         self: *Self,
         blob_name: []const u8,
         metadata: []const MetadataEntry,
-        etag: []const u8,
+        etag: ?[]const u8,
         diag: ?*StorageError,
     ) BlobClientError!WriteResult {
         if (blob_name.len == 0) return error.EmptyField;
         try self.validateMetadata(metadata);
-        if (hasControlByte(etag)) return error.InvalidHeaderValue;
+        if (etag) |value| {
+            if (hasControlByte(value)) return error.InvalidHeaderValue;
+        }
 
         const encoded_blob = try encodeBlobPath(self.gpa, blob_name);
         defer self.gpa.free(encoded_blob);
@@ -717,12 +728,21 @@ pub const BlobClient = struct {
                 "x-ms-meta-{s}",
                 .{trimOws(entry.name)},
             );
-            try meta_names.append(self.gpa, name);
+            // Guard the name until the meta list takes it: a failed append
+            // would otherwise leave it allocated and unreferenced. The
+            // headers append runs first, so the guard covers every window
+            // before the meta list owns the name.
+            errdefer self.gpa.free(name);
             try headers.append(self.gpa, .{ .name = name, .value = trimOws(entry.value) });
+            try meta_names.append(self.gpa, name);
         }
         // The conditional write: a stale ETag fails with a precondition
-        // failure instead of overwriting a concurrent write.
-        try headers.append(self.gpa, .{ .name = "If-Match", .value = etag });
+        // failure instead of overwriting a concurrent write. The null ETag
+        // drops the If-Match header: the unconditional write replaces the
+        // metadata of whatever blob is there.
+        if (etag) |value| {
+            try headers.append(self.gpa, .{ .name = "If-Match", .value = value });
+        }
 
         const query = [_]sign.QueryParam{.{ .name = "comp", .value = "metadata" }};
         var response = try self.call(.PUT, url, wire_path, &query, headers.items, "", diag);
@@ -1508,6 +1528,38 @@ test "the setBlobMetadata request carries the comp=metadata shape and the If-Mat
     try testing.expect(findHeader(request.headers, "If-None-Match") == null);
     try testing.expect(request.body != null);
     try testing.expectEqual(@as(usize, 0), request.body.?.len);
+
+    const query = [_]sign.QueryParam{.{ .name = "comp", .value = "metadata" }};
+    try expectAuthorizationMatches(&fixture, test_resource, &query);
+}
+
+test "the setBlobMetadata without the etag carries no If-Match" {
+    // The unconditional form the checkpoint update of #75 uses: the same
+    // comp=metadata shape, and no If-Match header.
+    const gpa = testing.allocator;
+    const script = [_]Step{.{
+        .status = 200,
+        .headers = &.{
+            .{ .name = "ETag", .value = "0x8DFFFFFFFFFFF" },
+            .{ .name = "Last-Modified", .value = "Wed, 15 Nov 2023 00:00:00 GMT" },
+        },
+    }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, testing.io, test_endpoint, &script);
+    defer fixture.deinit();
+
+    var result = try fixture.client.setBlobMetadata(test_blob, &test_metadata, null, null);
+    defer result.deinit(gpa);
+
+    const request = fixture.transport.captured.items[0];
+    try testing.expectEqual(std.http.Method.PUT, request.method);
+    try testing.expectEqualStrings(
+        test_endpoint ++ "/checkpoints/" ++ test_encoded_blob ++ "?comp=metadata",
+        request.url,
+    );
+    try testing.expect(findHeader(request.headers, "If-Match") == null);
+    try testing.expectEqualStrings("owner-1", findHeader(request.headers, "x-ms-meta-ownerid").?);
 
     const query = [_]sign.QueryParam{.{ .name = "comp", .value = "metadata" }};
     try expectAuthorizationMatches(&fixture, test_resource, &query);
