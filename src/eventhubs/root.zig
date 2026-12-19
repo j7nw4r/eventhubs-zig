@@ -103,6 +103,12 @@ pub const checkpoint_models = @import("checkpoint_models.zig");
 /// #73).
 pub const checkpoint_store = @import("checkpoint_store.zig");
 
+/// The Azure Blob Storage surface of milestone 5 (epic #40 §5 E4, issue
+/// #74): the SharedKey canonicalized-request signer, the purpose-built XML
+/// tokenizer, and the minimal blob client with the four operations the
+/// checkpoint store of #75 stands on.
+pub const storage = @import("storage/root.zig");
+
 /// The client facade type.
 pub const Client = client.Client;
 /// The options bag of the client facade.
@@ -169,6 +175,7 @@ test {
     _ = recoverable;
     _ = checkpoint_models;
     _ = checkpoint_store;
+    _ = storage;
     // The wire-level recovery tests of design.md step 20 live in their own
     // file; the import from a test block registers them without compiling
     // the file into the library.

@@ -9,6 +9,7 @@ const std = @import("std");
 test {
     _ = @import("harness.zig");
     _ = @import("management_test.zig");
+    _ = @import("blob_test.zig");
     _ = @import("producer_test.zig");
     _ = @import("buffered_producer_test.zig");
     _ = @import("consumer_test.zig");

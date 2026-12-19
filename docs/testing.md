@@ -23,6 +23,10 @@ absent, so a machine without Docker still gets a green build.
 | `EVENTHUB_CONNECTION_STRING` | live | the namespace connection string; a secret, never printed |
 | `EVENTHUB_NAME` | live | the optional hub name; must match the `EntityPath` of the connection string |
 | `EVENTHUB_EMULATOR` | emulator | set to `1` so capability-skip rules apply |
+| `AZURITE_BLOB_ENDPOINT` | live | the blob endpoint of the Azurite round trip of issue #74, for example `http://127.0.0.1:10000/devstoreaccount1`; the blob test skips without it |
+| `AZURITE_BLOB_ACCOUNT` | live | the optional blob account name; defaults to the well-known Azurite development account |
+| `AZURITE_BLOB_ACCOUNT_KEY` | live | the optional base64 account key; defaults to the public Azurite development key |
+| `AZURITE_BLOB_CONTAINER` | live | the optional container name; the blob test creates a unique container when it is absent |
 | `AMQP_INTEROP_ADDR` | interop | the Artemis AMQP address, for example `localhost:5672` |
 | `AMQP_INTEROP_USER`, `AMQP_INTEROP_PASSWORD` | interop | the Artemis SASL PLAIN identity |
 | `AMQP_LIVE_HOST`, `AMQP_LIVE_PORT` | amqp live | the broker host and port of the `src/amqp` live tests |
