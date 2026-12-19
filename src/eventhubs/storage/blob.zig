@@ -207,13 +207,18 @@ pub const HttpTransport = struct {
             http_headers[i] = .{ .name = header.name, .value = header.value };
         }
 
-        var req = try self.http.request(request.method, uri, .{
+        var req = self.http.request(request.method, uri, .{
             // Redirects are not followed: a 3xx lands in the client as a
             // non-2xx response, and the signed headers must not travel to
             // another origin.
             .redirect_behavior = .unhandled,
             .extra_headers = http_headers,
-        });
+        }) catch |err| {
+            // The request failed before the defers below registered: the
+            // header array frees here.
+            gpa.free(http_headers);
+            return err;
+        };
         // The defers run in the reverse order: the request deinits while
         // the headers it borrows are still alive.
         defer gpa.free(http_headers);
@@ -237,7 +242,13 @@ pub const HttpTransport = struct {
         // The response headers are copied before the body read: the head
         // strings are invalidated by the reader call below.
         var headers: std.ArrayListUnmanaged(sign.Header) = .empty;
-        errdefer headers.deinit(gpa);
+        errdefer {
+            for (headers.items) |header| {
+                gpa.free(header.name);
+                gpa.free(header.value);
+            }
+            headers.deinit(gpa);
+        }
         var head_it = std.mem.splitScalar(u8, response.head.bytes, '\n');
         _ = head_it.first(); // the status line
         while (head_it.next()) |line| {
@@ -263,13 +274,23 @@ pub const HttpTransport = struct {
             };
         };
 
+        // The response copies transfer to the caller: the owned header
+        // array and the owned body. A failure after the first transfer
+        // frees what the transfer already took ownership of.
+        const owned_headers = if (headers.items.len == 0) &.{} else try headers.toOwnedSlice(gpa);
+        errdefer {
+            for (owned_headers) |header| {
+                gpa.free(header.name);
+                gpa.free(header.value);
+            }
+            if (owned_headers.len > 0) gpa.free(owned_headers);
+        }
+        const owned_body = if (body_out.written().len == 0) "" else try body_out.toOwnedSlice();
+
         return .{
             .status = @intFromEnum(response.head.status),
-            .headers = if (headers.items.len == 0)
-                &.{}
-            else
-                try headers.toOwnedSlice(gpa),
-            .body = if (body_out.written().len == 0) "" else try body_out.toOwnedSlice(),
+            .headers = owned_headers,
+            .body = owned_body,
         };
     }
 
@@ -624,9 +645,13 @@ pub const BlobClient = struct {
         try headers.append(self.gpa, .{ .name = "x-ms-date", .value = date });
         try headers.append(self.gpa, .{ .name = "x-ms-version", .value = self.api_version });
         for (metadata) |entry| {
-            const name = try std.fmt.allocPrint(self.gpa, "x-ms-meta-{s}", .{entry.name});
+            const name = try std.fmt.allocPrint(
+                self.gpa,
+                "x-ms-meta-{s}",
+                .{trimOws(entry.name)},
+            );
             try meta_names.append(self.gpa, name);
-            try headers.append(self.gpa, .{ .name = name, .value = entry.value });
+            try headers.append(self.gpa, .{ .name = name, .value = trimOws(entry.value) });
         }
         // The create-only condition: the call fails with a conflict when
         // the blob exists instead of overwriting it.
@@ -679,9 +704,13 @@ pub const BlobClient = struct {
         try headers.append(self.gpa, .{ .name = "x-ms-date", .value = date });
         try headers.append(self.gpa, .{ .name = "x-ms-version", .value = self.api_version });
         for (metadata) |entry| {
-            const name = try std.fmt.allocPrint(self.gpa, "x-ms-meta-{s}", .{entry.name});
+            const name = try std.fmt.allocPrint(
+                self.gpa,
+                "x-ms-meta-{s}",
+                .{trimOws(entry.name)},
+            );
             try meta_names.append(self.gpa, name);
-            try headers.append(self.gpa, .{ .name = name, .value = entry.value });
+            try headers.append(self.gpa, .{ .name = name, .value = trimOws(entry.value) });
         }
         // The conditional write: a stale ETag fails with a precondition
         // failure instead of overwriting a concurrent write.
@@ -899,6 +928,18 @@ fn hasControlByte(text: []const u8) bool {
         if (byte < 0x20 or byte == 0x7f) return true;
     }
     return false;
+}
+
+/// The OWS trim of a metadata name or value: the HTTP parsers strip the
+/// leading and trailing spaces and tabs of a header value, and the service
+/// signs what it sees, so the client trims before it builds the header:
+/// the wire, the signature, and the service all carry the trimmed form.
+fn trimOws(text: []const u8) []const u8 {
+    var start: usize = 0;
+    var end: usize = text.len;
+    while (start < end and (text[start] == ' ' or text[start] == '\t')) start += 1;
+    while (end > start and (text[end - 1] == ' ' or text[end - 1] == '\t')) end -= 1;
+    return text[start..end];
 }
 
 /// Percent-encode one blob name for the wire path: every byte that is not
@@ -1688,6 +1729,39 @@ test "the metadata with a control byte is rejected" {
         error.InvalidHeaderValue,
         fixture.client.putBlob(test_blob, &bad, null),
     );
+}
+
+test "the metadata OWS comes off the header before the wire and the signature" {
+    // The HTTP parsers strip the leading and trailing spaces and tabs of a
+    // header value, and the service signs what it sees: the client trims
+    // before it builds the header, so the wire, the signature, and the
+    // service all carry the trimmed form.
+    const gpa = testing.allocator;
+    const script = [_]Step{.{
+        .status = 201,
+        .headers = &.{
+            .{ .name = "ETag", .value = "0x8D1234567890B" },
+            .{ .name = "Last-Modified", .value = "Tue, 14 Nov 2023 22:13:20 GMT" },
+        },
+    }};
+
+    var fixture: Fixture = undefined;
+    try fixture.start(gpa, testing.io, test_endpoint, &script);
+    defer fixture.deinit();
+
+    const padded = [_]MetadataEntry{.{
+        .name = " ownerid ",
+        .value = "  owner-1  ",
+    }};
+    var result = try fixture.client.putBlob(test_blob, &padded, null);
+    defer result.deinit(gpa);
+
+    const request = fixture.transport.captured.items[0];
+    try testing.expectEqualStrings("owner-1", findHeader(request.headers, "x-ms-meta-ownerid").?);
+
+    // The signed assembly matches the trimmed header: the signature check
+    // recomputes it from the headers that went on the wire.
+    try expectAuthorizationMatches(&fixture, test_resource, &.{});
 }
 
 test "the invalid account key and endpoint are rejected at init" {

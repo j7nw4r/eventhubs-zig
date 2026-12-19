@@ -73,13 +73,14 @@ test "the blob client round trips against Azurite" {
     const key = try storage.sign.decodeAccountKey(gpa, key_b64);
     defer gpa.free(key);
 
-    // The container: the given one, or a fresh unique one.
+    // The container: the given one, or a fresh unique one. Both forms are
+    // owned allocations, and the defer frees whichever one it is.
     const given_container = try envAlloc(gpa, container_var);
     const run = try harness.runId(gpa, io);
     defer gpa.free(run);
     const container = given_container orelse
         try std.fmt.allocPrint(gpa, "ehlive-{s}", .{run});
-    defer if (given_container == null) gpa.free(container);
+    defer gpa.free(container);
 
     if (given_container == null) {
         try createContainer(gpa, io, endpoint, account, key, container);

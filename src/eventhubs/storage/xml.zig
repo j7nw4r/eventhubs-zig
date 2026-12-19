@@ -115,6 +115,9 @@ const Parser = struct {
         if (self.pos >= self.doc.len) return error.UnexpectedEndOfInput;
         if (self.doc[self.pos] != '<') return error.ExpectedTagOpen;
         const root = try self.parseElement();
+        // The root owns its allocations from here on: a failure of the
+        // trailing checks frees it with the document.
+        errdefer root.deinit(self.gpa);
         try self.skipMisc();
         if (self.pos < self.doc.len) return error.TrailingContent;
         return root;
@@ -261,6 +264,9 @@ const Parser = struct {
 
             // A child element.
             const child_node = try self.parseElement();
+            // The child owns its allocations until the append takes them:
+            // a failing append frees the child here.
+            errdefer child_node.deinit(self.gpa);
             try children.append(self.gpa, child_node);
         }
     }
@@ -297,7 +303,18 @@ const Parser = struct {
                 std.fmt.parseInt(u32, digits[1..], 16) catch return error.InvalidEntity
             else
                 std.fmt.parseInt(u32, digits, 10) catch return error.InvalidEntity;
-            if (codepoint == 0 or codepoint > 0x10_FFFF) return error.InvalidEntity;
+            // The legal XML character ranges: the tab, the line feed, the
+            // carriage return, the printable range below the surrogates,
+            // the range above them, and the supplementary plane. Several
+            // of the illegal code points produce invalid UTF-8 instead of
+            // a clean failure, so the check runs before the encoding.
+            const legal = codepoint == 0x9 or
+                codepoint == 0xA or
+                codepoint == 0xD or
+                (codepoint >= 0x20 and codepoint <= 0xD7FF) or
+                (codepoint >= 0xE000 and codepoint <= 0xFFFD) or
+                (codepoint >= 0x10000 and codepoint <= 0x10FFFF);
+            if (!legal) return error.InvalidEntity;
             try appendUtf8(text, self.gpa, codepoint);
             return;
         }
@@ -310,14 +327,15 @@ const Parser = struct {
     }
 };
 
-/// Append one codepoint as UTF-8.
+/// Append one codepoint as UTF-8: one byte below U+0080, two below
+/// U+0800, three below U+10000, and four for the supplementary plane.
 fn appendUtf8(text: *std.ArrayList(u8), gpa: Allocator, codepoint: u32) !void {
     if (codepoint < 0x80) {
         try text.append(gpa, @intCast(codepoint));
     } else if (codepoint < 0x800) {
         try text.append(gpa, @intCast(0xC0 | (codepoint >> 6)));
         try text.append(gpa, @intCast(0x80 | (codepoint & 0x3F)));
-    } else if (codepoint < 0x10_0000) {
+    } else if (codepoint < 0x1_0000) {
         try text.append(gpa, @intCast(0xE0 | (codepoint >> 12)));
         try text.append(gpa, @intCast(0x80 | ((codepoint >> 6) & 0x3F)));
         try text.append(gpa, @intCast(0x80 | (codepoint & 0x3F)));
@@ -473,6 +491,44 @@ test "the numeric entity decodes into the text" {
     defer root.deinit(testing.allocator);
 
     try testing.expectEqualStrings("xAyJz", child(root, "Name").?.text);
+}
+
+test "the supplementary-plane reference decodes as four byte UTF-8" {
+    // U+1F600 sits above the three-byte boundary: the decoder must take
+    // the four-byte branch, because the three-byte form of it is not valid
+    // UTF-8.
+    const doc =
+        \\<A><Name>&#x1F600;</Name></A>
+    ;
+    var root = try parse(testing.allocator, doc);
+    defer root.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("\u{1F600}", child(root, "Name").?.text);
+    // The decoded text carries the four-byte sequence F0 9F 98 80.
+    const text = child(root, "Name").?.text;
+    try testing.expectEqualSlices(u8, &.{ 0xF0, 0x9F, 0x98, 0x80 }, text);
+}
+
+test "the illegal XML character references fail" {
+    // The surrogates, the XML-forbidden control characters, and the
+    // noncharacters are not legal XML characters: the parse fails instead
+    // of emitting invalid UTF-8.
+    try testing.expectError(
+        error.InvalidEntity,
+        parse(testing.allocator, "<A>&#xD800;</A>"),
+    );
+    try testing.expectError(
+        error.InvalidEntity,
+        parse(testing.allocator, "<A>&#1;</A>"),
+    );
+    try testing.expectError(
+        error.InvalidEntity,
+        parse(testing.allocator, "<A>&#xFFFE;</A>"),
+    );
+    try testing.expectError(
+        error.InvalidEntity,
+        parse(testing.allocator, "<A>&#x110000;</A>"),
+    );
 }
 
 test "the error fixture exposes the code and the message" {
