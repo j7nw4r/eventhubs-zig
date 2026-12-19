@@ -40,6 +40,19 @@ the package and of both modules.
   pre-2017-07-29 services. The 412, 409, and 404 answers classify into
   the claim-flow categories, and the live tier runs the round trip
   against Azurite behind the `AZURITE_BLOB_ENDPOINT` guard.
+- The blob checkpoint store of milestone 5 (issue #75, epic #40 §5 E5):
+  the `CheckpointStore` vtable over the E4 blob client, the production
+  shape of the checkpoint surface. The claim is the conditional metadata
+  write when the record carries an ETag and the create-only write when it
+  does not; the 412 `ConditionNotMet` and the 409 `BlobAlreadyExists` are
+  lost claims, successful outcomes with the record omitted, and the
+  distinction from the real errors that wear the same status runs over the
+  `x-ms-error-code` header with the XML fallback. The checkpoint update is
+  the unconditional metadata write with the 404-create fallback, and only
+  ownerships are ETag-guarded: no blob lease exists anywhere, the
+  concurrency is purely the conditional headers. The mock tier ports the
+  Rust companion's tests, and the live tier gains the two-processor
+  contention run against Azurite behind the same guard.
 
 ## 1.0.0 - 2026-12-09
 
