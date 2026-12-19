@@ -29,6 +29,17 @@ the package and of both modules.
   lands on one key set however the caller spells the group. A stale ETag
   is a lost claim, never an error: the store omits the partition and the
   batch continues, and every write rotates the ETag to a fresh UUID.
+- The minimal Azure Blob Storage client of milestone 5 (issue #74, epic
+  #40 §5 E4): the SharedKey canonicalized-request signer with the
+  culture-ordered `x-ms-*` header sort, the purpose-built XML tokenizer
+  for the list pages and the error bodies, and the four operations the
+  blob checkpoint store stands on: putBlob with the `If-None-Match: *`
+  create condition, setBlobMetadata with the `If-Match` ETag guard, the
+  paginated listBlobs, and the error extraction with the
+  `x-ms-error-code` header and the XML `<Error><Code>` fallback for the
+  pre-2017-07-29 services. The 412, 409, and 404 answers classify into
+  the claim-flow categories, and the live tier runs the round trip
+  against Azurite behind the `AZURITE_BLOB_ENDPOINT` guard.
 
 ## 1.0.0 - 2026-12-09
 
