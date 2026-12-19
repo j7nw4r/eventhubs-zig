@@ -537,13 +537,20 @@ pub const BlobClient = struct {
     const Self = @This();
 
     /// Build the client over `transport`. The call takes ownership of the
-    /// transport and frees it in `deinit`.
+    /// transport: it frees the transport on every failure path, and the
+    /// success path frees it in `deinit`.
     pub fn init(
         gpa: Allocator,
         io: Io,
         transport: Transport,
         options: Options,
     ) BlobClientError!*Self {
+        // The transport is owned from the first line: every failure path
+        // below frees it, so a rejected endpoint or account key never
+        // leaks the transport, and the success path hands it to `deinit`.
+        var transport_owned = true;
+        errdefer if (transport_owned) transport.deinit();
+
         if (options.account_name.len == 0 or options.container.len == 0) return error.EmptyField;
         if (hasControlByte(options.account_name)) return error.InvalidHeaderValue;
 
@@ -590,6 +597,7 @@ pub const BlobClient = struct {
             .container = container,
             .api_version = default_api_version,
         };
+        transport_owned = false;
         return self;
     }
 
@@ -1118,6 +1126,7 @@ const Captured = struct {
 const FakeTransport = struct {
     steps: []const Step,
     step_index: usize = 0,
+    deinit_count: usize = 0,
     captured: std.ArrayListUnmanaged(Captured) = .empty,
 
     fn transport(self: *FakeTransport) Transport {
@@ -1172,8 +1181,10 @@ const FakeTransport = struct {
     }
 
     fn deinitImpl(ptr: *anyopaque) void {
-        // The test fixture owns the fake and frees the captures.
-        _ = ptr;
+        // The test fixture owns the fake and frees the captures; the
+        // counter records how many times the client freed the transport.
+        const self: *FakeTransport = @ptrCast(@alignCast(ptr));
+        self.deinit_count += 1;
     }
 
     fn freeCaptured(self: *FakeTransport, gpa: Allocator) void {
@@ -1810,4 +1821,25 @@ test "the invalid account key and endpoint are rejected at init" {
             .container = "",
         }),
     );
+}
+
+test "the init failure frees the transport the client took ownership of" {
+    const gpa = testing.allocator;
+
+    // The rejected endpoint fails init after the ownership is taken: the
+    // transport must come back freed, never leak. The counting fake
+    // records the one free the failure path performs.
+    var transport: FakeTransport = .{ .steps = &.{} };
+    defer transport.freeCaptured(gpa);
+
+    try testing.expectError(
+        error.InvalidEndpoint,
+        BlobClient.init(gpa, testing.io, transport.transport(), .{
+            .account_name = test_account,
+            .account_key = test_key_b64,
+            .endpoint = "not a url",
+            .container = test_container,
+        }),
+    );
+    try testing.expectEqual(@as(usize, 1), transport.deinit_count);
 }

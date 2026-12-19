@@ -86,17 +86,16 @@ test "the blob client round trips against Azurite" {
         try createContainer(gpa, io, endpoint, account, key, container);
     }
 
-    // The client under test. The init takes ownership of the transport.
+    // The client under test. The init takes ownership of the transport:
+    // it frees the transport on every failure path and in the client
+    // deinit, so the catch carries no cleanup of its own.
     var http = try storage.blob.HttpTransport.init(gpa, io);
-    const client = storage.blob.BlobClient.init(gpa, io, http.transport(), .{
+    const client = try storage.blob.BlobClient.init(gpa, io, http.transport(), .{
         .account_name = account,
         .account_key = key_b64,
         .endpoint = endpoint,
         .container = container,
-    }) catch |err| {
-        http.deinit();
-        return err;
-    };
+    });
     defer client.deinit();
 
     // The run isolates its blobs under one prefix.
